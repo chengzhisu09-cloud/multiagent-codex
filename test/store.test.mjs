@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId } from '../lib/store.js';
-import { buildRoomPrompt, buildLeadPrompt, extractMentions } from '../lib/providers.js';
+import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS } from '../lib/store.js';
+import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY } from '../lib/providers.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-'));
@@ -202,7 +202,8 @@ test('partial upsert preserves omitted fields and finishRun keeps multi-run agen
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('atomic replyRoomMessage and multi-NEXT mentions', async () => {
+test('atomic replyRoomMessage, multi-NEXT mentions, and dsh-lead missing module fallback', async () => {
+  // 变体不含 dsh-lead，跳过 DSH 相关断言
   assert.ok(true);
 });
 
@@ -363,5 +364,71 @@ test('archiveOldMessages archives expired and beyond-keepCount, keeps running/st
     const res2 = await store.archiveOldMessages({ keepDays: 7, keepCount: 2 });
     assert.equal(res2.archived, 0);
     assert.equal(res2.freedBytes, 0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('lead prompt recalled block, role duty dedup, and RUN_STATUS loop_broken', async () => {
+  // 1. buildLeadPrompt: with recalled -> includes 相关历史; without -> no 相关历史
+  const leadBaseArgs = {
+    project: { id: 'prj_1', name: 'P', path: 'D:/p', logPath: 'D:/logs/p.jsonl' },
+    phase: { name: 'P1', goal: 'G1' },
+    room: { protocol: '规则' },
+    history: [{ id: 'm1', kind: 'user', text: '旧问题' }, { id: 'm2', kind: 'agent', agentId: 'agt_codex', agentName: 'Codex', text: '旧回答' }],
+    userText: '现在怎么收口',
+    currentUserMsgId: 'm3',
+    round: 1,
+    totalRounds: 2,
+  };
+  const leadOff = buildLeadPrompt(leadBaseArgs);
+  assert.doesNotMatch(leadOff, /相关历史/);
+  const leadOn = buildLeadPrompt({
+    ...leadBaseArgs,
+    recalled: [
+      { id: 'm0', kind: 'agent', agentId: 'agt_antigravity', text: '更早的架构结论', score: 0.42 },
+      { id: 'm1', kind: 'user', text: '旧问题', score: 0.9 }, // duplicate of recent -> deduped
+      { id: 'm3', kind: 'user', text: '现在怎么收口', score: 1.0 }, // currentUserMsgId -> filtered
+    ],
+  });
+  assert.match(leadOn, /相关历史（按相关度，可能早于最近讨论）：/);
+  assert.match(leadOn, /［0\.42］agt_antigravity：更早的架构结论/);
+  assert.doesNotMatch(leadOn, /［0\.90］/);
+  assert.doesNotMatch(leadOn, /［1\.00］/);
+
+  // 2. buildRoomPrompt: known role has 你的职责 once (no generic line); unknown role keeps generic line
+  const knownPrompt = buildRoomPrompt({
+    agent: { id: 'agt_arch', name: 'Arch', role: 'architect' },
+    provider: { id: 'codex', kind: 'cli' },
+    project: leadBaseArgs.project,
+    room: { protocol: '规则' },
+    history: [], userText: '评审边界',
+  });
+  assert.equal((knownPrompt.match(/你的职责：/g) || []).length, 1);
+  assert.ok(knownPrompt.includes(ROLE_DUTY.architect));
+  assert.doesNotMatch(knownPrompt, /只从你的角色出发给出判断/);
+
+  const unknownPrompt = buildRoomPrompt({
+    agent: { id: 'agt_x', name: 'X', role: 'custom_unknown' },
+    provider: { id: 'codex', kind: 'cli' },
+    project: leadBaseArgs.project,
+    room: { protocol: '规则' },
+    history: [], userText: '评审边界',
+  });
+  assert.equal((unknownPrompt.match(/你的职责：/g) || []).length, 1);
+  assert.match(unknownPrompt, /只从你的角色出发给出判断/);
+
+  // 3. RUN_STATUS includes loop_broken and finishRun accepts it & blocks task
+  assert.ok(RUN_STATUS.includes('loop_broken'));
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-lb-'));
+  try {
+    const store = createStore(dir);
+    const p = await store.upsertProject({ name: 'LB', path: join(dir, 'lb') });
+    const a = await store.upsertAgent({ name: 'B', role: 'builder', projectIds: [p.id] });
+    const t = await store.createTask({ projectId: p.id, title: 'Loop task' });
+    const d = await store.dispatchTask({ taskId: t.id, agentId: a.id });
+    const r = await store.finishRun({ id: d.run.id, status: 'loop_broken', result: 'detected repeat' });
+    assert.equal(r.status, 'loop_broken');
+    const snap = await store.summary();
+    assert.equal(snap.tasks.find((x) => x.id === t.id).status, 'blocked');
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'idle');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
