@@ -1,0 +1,29 @@
+{
+  "name": "multiagent-codex",
+  "version": "0.1.0",
+  "description": "Codex 坐首席的多 Agent 作战会议室：让多个 agent 在同一张桌上讨论、互相反驳、被宿主审计。",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "scripts",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.4"
+  },
+  "scripts": {
+    "check": "node --check lib/index.js && node --check lib/store.js && node --check lib/ui-client.js",
+    "test": "node --test test/store.test.mjs"
+  },
+  "license": "MIT"
+}

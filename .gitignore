@@ -1,0 +1,32 @@
+# 依赖与构建产物
+node_modules/
+dist/
+
+# 本地备份（每次改动前的快照，不进仓库）
+.backups/
+*.bak-*
+*.bak
+
+# 运行时状态（含真实项目数据，绝不入库）
+state/
+*.log
+*.tmp
+
+# 环境变量
+.env
+.env.*
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+
+# 版权素材：第三方游戏截图/参考图不入库
+reference/ui-sample-*.jpg
+reference/ui-sample-*.png
+reference/ui-sample-*.webp
+
+# 内部工作文档：代码审查/影响声明/交接记录，不对外发布
+CODE-REVIEW-*.md
+*-影响声明-*.md
+*-红线-*.md
+*-交接-*.md
