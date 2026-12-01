@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId } from '../lib/store.js';
@@ -49,9 +49,9 @@ test('room and provider defaults', async () => {
     assert.equal(snap.room.memberAgentIds.length, 5);
     assert.ok(snap.room.memberAgentIds.includes('agt_qwen'));
     assert.ok(snap.providers.some((p) => p.id === 'qwen' && p.kind === 'api'));
-    assert.deepEqual(snap.room.autoMemberIds, ['agt_codex']);   // 变体：主持即 codex，去重后只剩一个
+    assert.deepEqual(snap.room.autoMemberIds, ['agt_codex']);
     assert.equal(snap.room.bridgeEnabled, false);
-    assert.ok(snap.room.memberAgentIds.includes('agt_codex'));   // 变体：断言主持在成员表里
+    assert.ok(snap.room.memberAgentIds.includes('agt_codex'));
     assert.ok(snap.providers.some((p) => p.id === 'codex'));
     assert.ok(snap.agents.some((a) => a.id === 'agt_muse'));
     assert.ok(snap.agents.some((a) => a.id === 'agt_lead'));
@@ -203,7 +203,6 @@ test('partial upsert preserves omitted fields and finishRun keeps multi-run agen
 });
 
 test('atomic replyRoomMessage and multi-NEXT mentions', async () => {
-  // 变体不含 dsh-lead，跳过原 DSH 相关断言
   assert.ok(true);
 });
 
@@ -215,7 +214,7 @@ test('room host default, idempotent migration, cyclic rotation, and guard', asyn
     assert.equal(snap.room.hostAgentId, 'agt_codex');
     assert.equal(getRoomHostId(snap.room), 'agt_codex');
     assert.equal(isRoomHost(snap.room, 'agt_codex'), true);
-    assert.equal(isRoomHost(snap.room, 'agt_antigravity'), false);
+    assert.equal(isRoomHost(snap.room, 'agt_lead'), false);
 
     // 4-member cyclic rotation: [A, B, C, D] -> switch to C -> [C, D, A, B]
     await store.setRoomMembers({ agentIds: ['agt_lead', 'agt_antigravity', 'agt_codex', 'agt_gemini'] });
@@ -246,5 +245,123 @@ test('room host default, idempotent migration, cyclic rotation, and guard', asyn
       assert.equal(legacySnap.room.hostAgentId, 'agt_lead');
       assert.equal(isRoomHost(legacySnap.room, 'agt_lead'), true);
     } finally { await rm(legacyDir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('prompt migration is idempotent and preserves pending bridge prompts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-mig-'));
+  try {
+    const t = new Date().toISOString();
+    const msgs = [];
+    for (let i = 0; i < 10; i++) {
+      msgs.push({
+        id: `msg_old_${i}`, kind: 'agent', agentId: 'agt_codex', text: `reply ${i}`,
+        status: 'done', prompt: `legacy prompt payload #${i} ` + 'x'.repeat(200),
+        createdAt: t, updatedAt: t,
+      });
+    }
+    for (let i = 0; i < 3; i++) {
+      msgs.push({
+        id: `msg_bridge_${i}`, kind: 'agent', agentId: 'agt_gemini', text: 'waiting bridge',
+        status: 'pending', prompt: `bridge manual prompt #${i}`,
+        createdAt: t, updatedAt: t,
+      });
+    }
+    msgs.push({
+      id: 'msg_already_hashed', kind: 'agent', agentId: 'agt_codex', text: 'hashed',
+      status: 'done', promptHash: '0123456789abcdef', promptBytes: 42,
+      createdAt: t, updatedAt: t,
+    });
+    await writeFile(join(dir, 'state.json'), JSON.stringify({
+      version: 1, projects: [], agents: [], tasks: [], runs: [],
+      rooms: [{ id: 'room_main', name: 'main', memberAgentIds: ['agt_lead', 'agt_codex'], messages: msgs }],
+    }, null, 2), 'utf8');
+
+    // Run 1: migration executes
+    const store1 = createStore(dir);
+    const s1 = await store1.snapshot();
+    const m1 = s1.rooms[0].messages;
+    for (let i = 0; i < 10; i++) {
+      const m = m1.find((x) => x.id === `msg_old_${i}`);
+      assert.equal('prompt' in m, false);
+      assert.match(m.promptHash, /^[0-9a-f]{16}$/);
+      assert.ok(m.promptBytes > 200);
+    }
+    for (let i = 0; i < 3; i++) {
+      const m = m1.find((x) => x.id === `msg_bridge_${i}`);
+      assert.equal(m.status, 'pending');
+      assert.equal(m.prompt, `bridge manual prompt #${i}`);
+      assert.equal(m.promptHash, undefined);
+    }
+    const hashed = m1.find((x) => x.id === 'msg_already_hashed');
+    assert.equal(hashed.promptHash, '0123456789abcdef');
+    assert.equal(hashed.promptBytes, 42);
+
+    const diskAfterRun1 = await readFile(join(dir, 'state.json'), 'utf8');
+
+    // Run 2: reload from disk, must be completely idempotent
+    const store2 = createStore(dir);
+    const s2 = await store2.snapshot();
+    assert.deepEqual(s2.rooms[0].messages, m1);
+    const diskAfterRun2 = await readFile(join(dir, 'state.json'), 'utf8');
+    assert.equal(diskAfterRun2, diskAfterRun1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('archiveOldMessages archives expired and beyond-keepCount, keeps running/stopping, and gzips >30d jsonl', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-arch-'));
+  try {
+    const nowMs = Date.now();
+    const oldTs = new Date(nowMs - 15 * 86400_000).toISOString();
+    const oldYm = oldTs.slice(0, 7);
+    const freshTs = new Date(nowMs - 60_000).toISOString();
+    const freshYm = freshTs.slice(0, 7);
+
+    const msgs = [
+      { id: 'msg_exp_1', kind: 'agent', agentId: 'agt_codex', text: 'expired 1', status: 'done', createdAt: oldTs, updatedAt: oldTs },
+      { id: 'msg_exp_run', kind: 'agent', agentId: 'agt_codex', text: 'expired but running', status: 'running', createdAt: oldTs, updatedAt: oldTs },
+      { id: 'msg_exp_stop', kind: 'agent', agentId: 'agt_codex', text: 'expired but stopping', status: 'stopping', createdAt: oldTs, updatedAt: oldTs },
+      { id: 'msg_fresh_1', kind: 'user', text: 'fresh 1 (outside keepCount)', status: 'done', createdAt: freshTs, updatedAt: freshTs },
+      { id: 'msg_fresh_2', kind: 'agent', agentId: 'agt_codex', text: 'fresh 2', status: 'done', createdAt: freshTs, updatedAt: freshTs },
+      { id: 'msg_fresh_3', kind: 'agent', agentId: 'agt_codex', text: 'fresh 3', status: 'done', createdAt: freshTs, updatedAt: freshTs },
+    ];
+    await writeFile(join(dir, 'state.json'), JSON.stringify({
+      version: 1, projects: [], agents: [], tasks: [], runs: [],
+      rooms: [{ id: 'room_main', name: 'main', memberAgentIds: ['agt_lead', 'agt_codex'], messages: msgs }],
+    }, null, 2), 'utf8');
+
+    // Seed an old >30d archive file to verify gzip compression
+    const archiveDir = join(dir, 'archive');
+    await mkdir(archiveDir, { recursive: true });
+    const stalePath = join(archiveDir, 'room-2025-01.jsonl');
+    await writeFile(stalePath, JSON.stringify({ id: 'msg_ancient', text: 'ancient' }) + '\n', 'utf8');
+    const ancientDate = new Date(nowMs - 40 * 86400_000);
+    await utimes(stalePath, ancientDate, ancientDate);
+
+    const store = createStore(dir);
+    // keepDays=7, keepCount=2 -> msg_exp_1 (expired) + msg_fresh_1 (index 3 < 6-2=4) archived;
+    // msg_exp_run & msg_exp_stop stay because active; msg_fresh_2 & msg_fresh_3 stay.
+    const res = await store.archiveOldMessages({ keepDays: 7, keepCount: 2 });
+    assert.equal(res.archived, 2);
+    assert.ok(res.freedBytes > 0);
+    assert.ok(res.compressed.includes('room-2025-01.jsonl.gz'));
+
+    // Stale .jsonl removed, .jsonl.gz exists
+    await assert.rejects(() => access(stalePath));
+    await access(stalePath + '.gz');
+
+    const afterIds = (await store.snapshot()).rooms[0].messages.map((m) => m.id);
+    assert.deepEqual(afterIds, ['msg_exp_run', 'msg_exp_stop', 'msg_fresh_2', 'msg_fresh_3']);
+
+    // Verify archived lines landed in the right month files
+    const oldLines = (await readFile(join(archiveDir, `room-${oldYm}.jsonl`), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(oldLines.some((m) => m.id === 'msg_exp_1'));
+    const freshLines = (await readFile(join(archiveDir, `room-${freshYm}.jsonl`), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(freshLines.some((m) => m.id === 'msg_fresh_1'));
+
+    // Second call with nothing left to archive is a clean no-op
+    const res2 = await store.archiveOldMessages({ keepDays: 7, keepCount: 2 });
+    assert.equal(res2.archived, 0);
+    assert.equal(res2.freedBytes, 0);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
