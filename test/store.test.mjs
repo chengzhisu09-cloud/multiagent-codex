@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION } from '../lib/store.js';
-import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, buildSpawnSpec, parseCloseResult } from '../lib/providers.js';
+import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, buildSpawnSpec, parseCloseResult, runApiProvider , killAllActive } from '../lib/providers.js';
 import { createRoomLock, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
@@ -822,4 +822,131 @@ test('C3: buildSpawnSpec and parseCloseResult handle gemini-web, agy, and codex 
 
   const stopped = parseCloseResult({ style: 'agy', code: 1, out: 'partial', model: 'm', killedByStop: true });
   assert.equal(stopped.status, 'stopped');
+});
+
+test('runApiProvider: SSE idle-timeout reset, idle/hard timeout, manual stop, and non-stream fallback', async () => {
+  const baseProvider = {
+    id: 'mock_api',
+    name: 'MockAPI',
+    kind: 'api',
+    baseUrl: 'https://mock.local/v1',
+    apiKey: 'test-key',
+    model: 'mock-reasoner',
+    maxTokens: 256,
+  };
+  const enc = new TextEncoder();
+
+  // 1. 持续输出（含 reasoning_content / 心跳 / UTF-8 跨 chunk 中文）总时长 > idleTimeoutMs 但不断流，且拿到 usage
+  const sseStream = new ReadableStream({
+    async start(controller) {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const fullChunk = enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: '思考中' } }] }) + '\n\n');
+      controller.enqueue(fullChunk);
+      await wait(45);
+      controller.enqueue(enc.encode(': keep-alive\n\n'));
+      await wait(45);
+      // 故意把 3 字节中文「好」劈成两个 chunk 验证 TextDecoder({ stream: true })
+      const zhBytes = enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: '你好' } }] }) + '\n\n');
+      const splitAt = zhBytes.length - 8;
+      controller.enqueue(zhBytes.slice(0, splitAt));
+      await wait(45);
+      controller.enqueue(zhBytes.slice(splitAt));
+      await wait(45);
+      controller.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: '世界' } }], usage: { total_tokens: 42 } }) + '\n\ndata: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  let capturedBody = null;
+  const okRes = await runApiProvider({
+    provider: baseProvider,
+    prompt: 'hi',
+    idleTimeoutMs: 110,
+    hardCapMs: 2000,
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      return new Response(sseStream, { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } });
+    },
+  });
+  assert.equal(capturedBody.stream, true);
+  assert.deepEqual(capturedBody.stream_options, { include_usage: true });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.status, 'done');
+  assert.equal(okRes.text, '你好世界');
+  assert.equal(okRes.usage?.total_tokens, 42);
+  assert.equal(okRes.model, 'mock-reasoner');
+
+  // 2. 空闲超时：吐一个 chunk 后沉默，超过 idleTimeoutMs 判 timeout
+  const idleRes = await runApiProvider({
+    provider: baseProvider,
+    prompt: 'hang',
+    idleTimeoutMs: 70,
+    hardCapMs: 2000,
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: '半截' } }] }) + '\n\n'));
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+  });
+  assert.equal(idleRes.ok, false);
+  assert.equal(idleRes.status, 'timeout');
+  assert.match(idleRes.error, /空闲超时/);
+
+  // 3. 硬上限超时：持续吐心跳但总时长超过 hardCapMs 判 timeout
+  let hardInterval = null;
+  const hardRes = await runApiProvider({
+    provider: baseProvider,
+    prompt: 'forever',
+    idleTimeoutMs: 500,
+    hardCapMs: 120,
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(controller) {
+        hardInterval = setInterval(() => {
+          try { controller.enqueue(enc.encode(': ping\n\n')); } catch {}
+        }, 25);
+      },
+      cancel() {
+        if (hardInterval) { clearInterval(hardInterval); hardInterval = null; }
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+  });
+  if (hardInterval) clearInterval(hardInterval);
+  assert.equal(hardRes.ok, false);
+  assert.equal(hardRes.status, 'timeout');
+  assert.match(hardRes.error, /硬上限/);
+
+  // 4. 手动停止（ACTIVE_ABORTS + killAllActive）返回 status:'stopped'
+  let stopTimer = null;
+  const stopRes = await runApiProvider({
+    provider: baseProvider,
+    prompt: 'stop me',
+    idleTimeoutMs: 5000,
+    hardCapMs: 10000,
+    fetchImpl: async () => {
+      stopTimer = setTimeout(() => killAllActive(), 40);
+      return new Response(new ReadableStream({ start() {} }), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+  });
+  if (stopTimer) clearTimeout(stopTimer);
+  assert.equal(stopRes.ok, false);
+  assert.equal(stopRes.status, 'stopped');
+  assert.match(stopRes.error, /手动停止/);
+
+  // 5. 非 text/event-stream 响应回退 res.text() + JSON 路径
+  const fallbackRes = await runApiProvider({
+    provider: baseProvider,
+    prompt: 'json',
+    idleTimeoutMs: 1000,
+    hardCapMs: 2000,
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: 'fallback ok' } }],
+      usage: { total_tokens: 9 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.status, 'done');
+  assert.equal(fallbackRes.text, 'fallback ok');
+  assert.equal(fallbackRes.usage?.total_tokens, 9);
 });
