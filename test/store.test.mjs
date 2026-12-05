@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access, readdir, rename } from 'node:fs/promises';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION } from '../lib/store.js';
+import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION, PROJECT_CONTEXT_FILE, PROJECT_CONTEXT_MAX_BYTES, readProjectContext } from '../lib/store.js';
 import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
 import { createRoomLock, createTaskExecutor, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
@@ -1536,4 +1536,67 @@ test('Fix3: Option B removes rubber-stamp riskAccepted gate from HTTP/MCP/UI', a
   assert.match(indexSrc, /MARK:risk-discipline-explicit/);
   assert.ok(!uiSrc.includes('riskAccepted:'), 'ui-client.js 不应再硬编码发送 riskAccepted:true');
   assert.ok(!uiSrc.includes('id="d-risk"'), 'ui-client.js 任务派发弹窗不应保留无意义勾选框');
+});
+
+test('project-context: dispatchTask injects <=2KB .project-context.md and skips silently when missing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-ctx-'));
+  const projDir = join(dir, 'repo');
+  await mkdir(projDir, { recursive: true });
+  const ctxPath = join(projDir, PROJECT_CONTEXT_FILE);
+  try {
+    const store = createStore(dir);
+    const p = await store.upsertProject({ name: 'CtxProj', path: projDir });
+    const a = await store.upsertAgent({ name: 'Worker', role: 'builder', projectIds: [p.id] });
+
+    // 1) 有上下文文件时注入到 prompt
+    await writeFile(ctxPath, '# CtxProj 上下文\n关键坑：mutate( 事务边界不可破。\n', 'utf8');
+    const t1 = await store.createTask({ projectId: p.id, title: 'T-with-ctx' });
+    const d1 = await store.dispatchTask({ taskId: t1.id, agentId: a.id });
+    assert.match(d1.prompt, /项目上下文（\.project-context\.md）/);
+    assert.match(d1.prompt, /mutate\( 事务边界不可破/);
+
+    // 2) 超 2 KB 多字节中文硬截断 <= 2048 字节且无替换字符
+    const big = '中文边界测试'.repeat(400);
+    await writeFile(ctxPath, big, 'utf8');
+    const readBack = await readProjectContext(projDir);
+    assert.ok(Buffer.byteLength(readBack, 'utf8') <= PROJECT_CONTEXT_MAX_BYTES);
+    assert.ok(!readBack.includes('\uFFFD'));
+    const t2 = await store.createTask({ projectId: p.id, title: 'T-big-ctx' });
+    const d2 = await store.dispatchTask({ taskId: t2.id, agentId: a.id });
+    const ctxMatch = d2.prompt.match(/项目上下文（\.project-context\.md）：\n([\s\S]*?)\n边界：/);
+    assert.ok(ctxMatch && Buffer.byteLength(ctxMatch[1], 'utf8') <= PROJECT_CONTEXT_MAX_BYTES);
+
+    // 3) 临时改名（文件缺失）→ 静默跳过，dispatchTask 仍成功
+    await rename(ctxPath, ctxPath + '.bak');
+    const t3 = await store.createTask({ projectId: p.id, title: 'T-missing-ctx' });
+    const d3 = await store.dispatchTask({ taskId: t3.id, agentId: a.id });
+    assert.equal(d3.run.status, 'queued');
+    assert.ok(!d3.prompt.includes('项目上下文（' + PROJECT_CONTEXT_FILE + '）'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('project-context: buildRoomPrompt hints only fsRead members without injecting file body', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-room-ctx-'));
+  try {
+    const sentinel = 'SENTINEL_CONTEXT_BODY_NEVER_INJECT';
+    await writeFile(join(dir, PROJECT_CONTEXT_FILE), sentinel, 'utf8');
+    const base = {
+      agent: { id: 'agt_codex', name: 'Codex', role: 'builder' },
+      project: { id: 'prj_x', name: 'X', path: dir },
+      room: { protocol: '规则' },
+      history: [],
+      userText: '核查状态',
+    };
+    const pRead = buildRoomPrompt({ ...base, provider: { id: 'codex', kind: 'cli', capabilities: { fsRead: true, fsWrite: true } } });
+    assert.ok(pRead.includes(PROJECT_CONTEXT_FILE), 'fsRead=true 成员应收到上下文文件提示');
+    assert.ok(!pRead.includes(sentinel), '圆桌绝不可注入上下文正文');
+
+    const pNoRead = buildRoomPrompt({ ...base, provider: { id: 'qwen', kind: 'api', capabilities: { fsRead: false, fsWrite: false } } });
+    assert.ok(!pNoRead.includes(PROJECT_CONTEXT_FILE), 'fsRead=false 成员不应收到读文件提示');
+    assert.ok(!pNoRead.includes(sentinel), 'fsRead=false 成员绝不可注入上下文正文');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
