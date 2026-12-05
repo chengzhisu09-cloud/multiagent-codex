@@ -4,8 +4,9 @@ import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access } from 'node:fs
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS } from '../lib/store.js';
-import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY } from '../lib/providers.js';
+import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION } from '../lib/store.js';
+import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, buildSpawnSpec, parseCloseResult } from '../lib/providers.js';
+import { createRoomLock, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-'));
@@ -244,8 +245,8 @@ test('room host default, idempotent migration, cyclic rotation, and guard', asyn
       }), 'utf8');
       const legacyStore = createStore(legacyDir);
       const legacySnap = await legacyStore.roomSnapshot();
-      assert.equal(legacySnap.room.hostAgentId, 'agt_lead');
-      assert.equal(isRoomHost(legacySnap.room, 'agt_lead'), true);
+      assert.equal(legacySnap.room.hostAgentId, 'agt_codex');
+      assert.equal(isRoomHost(legacySnap.room, 'agt_codex'), true);
     } finally { await rm(legacyDir, { recursive: true, force: true }); }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -587,4 +588,238 @@ test('adminStatus guards dispatch, migrates from legacy status, and keeps counts
     const inMembers = (rs.room?.members || []).find(x => x.id === a.id);
     if (inMembers) assert.ok(typeof inMembers.status === 'string', 'roomSnapshot().room.members 应带派生 status');
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// MARK:A2-C1-test — stopRoomRun 在 serial/parallel 模式下不污染 room.orch；orchestrate 模式先写 stopping 再 killAll；roomLock handoff 防误释放。
+test('A2/C1: stopRoomRun preserves room.orch in serial/parallel and sets stopping before killAll in orchestrate', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-stop-'));
+  try {
+    const store = createStore(dir);
+    await store.setRoomRun({ id: 'orch_prev', status: 'done', round: 2, maxRounds: 2, endedAt: '2026-01-01T00:00:00.000Z' });
+    const lock = createRoomLock();
+
+    // 1) idle 时返回 409
+    const idleRes = await stopRoomRun({ lock, store, killAll: () => 0 });
+    assert.equal(idleRes.code, 409);
+
+    // 2) serial 模式点停止：不污染历史 room.orch
+    const hSerial = lock.acquire('serial', null);
+    const bgSerial = hSerial.handoff();
+    // handoff 后原句柄 release 必须是 no-op
+    assert.equal(hSerial.release(), false);
+    assert.equal(lock.mode, 'serial');
+    const rSerial = await stopRoomRun({ lock, store, killAll: () => 1 });
+    assert.equal(rSerial.code, 200);
+    assert.equal(rSerial.body.mode, 'serial');
+    assert.equal(rSerial.body.runId, null);
+    assert.equal(lock.stopRequested, true);
+    let snap = await store.roomSnapshot();
+    assert.equal(snap.room.orch.id, 'orch_prev');
+    assert.equal(snap.room.orch.status, 'done');
+    assert.equal(bgSerial(), true);
+    assert.equal(lock.mode, 'idle');
+
+    // 3) parallel 模式点停止：不污染历史 room.orch
+    const hPar = lock.acquire('parallel', 'parallel:12345');
+    const rPar = await stopRoomRun({ lock, store, killAll: () => 2 });
+    assert.equal(rPar.code, 200);
+    assert.equal(rPar.body.mode, 'parallel');
+    assert.equal(rPar.body.runId, 'parallel:12345');
+    snap = await store.roomSnapshot();
+    assert.equal(snap.room.orch.id, 'orch_prev');
+    assert.equal(snap.room.orch.status, 'done');
+    hPar.release();
+
+    // 4) orchestrate 模式点停止：先写 stopping，再调 killAll；对已结束 run 的条件写为 no-op
+    await store.setRoomRun({ id: 'orch_live', status: 'running', round: 1, maxRounds: 2 });
+    const hOrch = lock.acquire('orchestrate', 'orch_live');
+    let statusAtKill = '';
+    const rOrch = await stopRoomRun({
+      lock,
+      store,
+      killAll: () => {
+        // 同步读盘确认 setRoomRun({ status:'stopping' }) 在 killAll 之前已经落盘
+        const disk = JSON.parse(fs.readFileSync(join(dir, 'state.json'), 'utf8'));
+        statusAtKill = disk.rooms[0].orch.status;
+        return 1;
+      },
+    });
+    assert.equal(rOrch.code, 200);
+    assert.equal(rOrch.body.mode, 'orchestrate');
+    assert.equal(statusAtKill, 'stopping', 'setRoomRun(stopping) 必须在 killAll 之前完成');
+    // 模拟 orchestrateRoom 正常收口为 stopped，再次条件写 stopping 不得回退状态
+    await store.setRoomRun({ id: 'orch_live', status: 'stopped', endedAt: new Date().toISOString() });
+    await store.setRoomRun({ id: 'orch_live', status: 'stopping', onlyIfStatus: 'running' });
+    snap = await store.roomSnapshot();
+    assert.equal(snap.room.orch.status, 'stopped');
+    hOrch.release();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// MARK:A3-B5-test — projectPath 为空但指纹存在时假跑审计仍触发；providerHasCap 统一能力推断。
+test('A3/B5: auditAgentReply triggers claim_without_diff when projectPath is empty and fingerprints match', () => {
+  const agy = { id: 'antigravity', kind: 'cli', cliStyle: 'agy' };
+  const gemWeb = { id: 'gemini_web', kind: 'cli', cliStyle: 'gemini-web' };
+  assert.equal(providerHasCap(agy, 'fsWrite'), true);
+  assert.equal(providerHasCap(gemWeb, 'fsRead'), false);
+  assert.equal(providerHasCap({ kind: 'api', capabilities: { fsRead: true } }, 'fsRead'), true);
+
+  const unchanged = auditAgentReply({
+    text: '已修改 lib/store.js，完成修复。',
+    provider: agy,
+    projectPath: '',
+    beforeFingerprint: 'fp_same_1234',
+    afterFingerprint: 'fp_same_1234',
+  });
+  assert.ok(unchanged.flags.includes('claim_without_diff'), 'projectPath 为空且指纹未变时必须触发 claim_without_diff');
+
+  const changed = auditAgentReply({
+    text: '已修改 lib/store.js，完成修复。',
+    provider: agy,
+    projectPath: '',
+    beforeFingerprint: 'fp_before_111',
+    afterFingerprint: 'fp_after_222',
+  });
+  assert.equal(changed.flags.includes('claim_without_diff'), false);
+});
+
+// MARK:A4-test — handleRoomReply 先校验再落盘，缺 agentId 时不产生孤儿提案；合法回复同步提取 proposals 与 mentions。
+test('A4: handleRoomReply rejects missing agentId without creating orphan proposals', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-reply-'));
+  try {
+    const store = createStore(dir);
+    const bodyWithProposal = {
+      text: '建议升级 [[PROPOSAL]]{"title":"孤儿提案检测","why":"测试顺序","kind":"change"}[[/PROPOSAL]] @agt_codex',
+    };
+    await assert.rejects(() => handleRoomReply({ store, body: bodyWithProposal }), /agentId is required/);
+    const afterFail = await store.summary();
+    assert.equal(afterFail.proposals.length, 0, '缺 agentId 失败时不应留下任何孤儿提案');
+
+    const okRes = await handleRoomReply({
+      store,
+      body: { ...bodyWithProposal, agentId: 'agt_gemini' },
+    });
+    assert.equal(okRes.proposals.length, 1);
+    assert.deepEqual(okRes.message.proposals, ['孤儿提案检测']);
+    assert.ok(okRes.message.mentions.includes('agt_codex'));
+    const afterOk = await store.summary();
+    assert.equal(afterOk.proposals.length, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// MARK:B2-C2-test — schemaVersion 迁移覆盖全部历史项（含 B2 删除分支的等价结果）且严格幂等。
+test('B2/C2: schemaVersion migrations upgrade legacy state cleanly and are strictly idempotent', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-schema-'));
+  const prevGlmModel = process.env.GLM_MODEL;
+  delete process.env.GLM_MODEL;
+  try {
+    const t = new Date().toISOString();
+    // 构造无 schemaVersion 的老盘，同时命中 B2（kimi maxTokens=800、antigravity 无 timeoutMs）与其他迁移
+    await writeFile(join(dir, 'state.json'), JSON.stringify({
+      version: 1,
+      projects: [],
+      agents: [
+        { id: 'agt_gemini', name: 'Gemini', role: 'researcher', providerId: 'gemini', description: '超长旧描述'.repeat(30), model: 'inherit', maxParallel: 1, projectIds: [], status: 'offline', createdAt: t, updatedAt: t },
+      ],
+      providers: [
+        { id: 'glm', name: 'GLM', kind: 'api', model: 'glm-4.6', maxTokens: 800, createdAt: t, updatedAt: t },
+        { id: 'kimi', name: 'Kimi', kind: 'api', model: 'kimi-k3', maxTokens: 800, createdAt: t, updatedAt: t },
+        { id: 'antigravity', name: 'AG', kind: 'app', appPath: 'C:/legacy/ag.exe', status: 'bridge', createdAt: t, updatedAt: t },
+        { id: 'codex', name: 'Codex', kind: 'cli', command: 'codex', timeoutMs: 60000, status: 'ready', createdAt: t, updatedAt: t },
+      ],
+      tasks: [],
+      runs: [],
+      rooms: [{ id: 'room_main', name: 'old', contextLimit: 6, messages: [] }],
+    }, null, 2), 'utf8');
+
+    // Run 1: 执行 0 → LATEST_SCHEMA_VERSION 迁移
+    const store1 = createStore(dir);
+    const snap1 = await store1.snapshot();
+    assert.equal(snap1.schemaVersion, LATEST_SCHEMA_VERSION);
+    const glm = snap1.providers.find((p) => p.id === 'glm');
+    const kimi = snap1.providers.find((p) => p.id === 'kimi');
+    const ag = snap1.providers.find((p) => p.id === 'antigravity');
+    const codex = snap1.providers.find((p) => p.id === 'codex');
+    const gem = snap1.agents.find((a) => a.id === 'agt_gemini');
+    assert.equal(glm.model, 'glm-4.5-air');
+    assert.equal(glm.maxTokens, 2400);
+    assert.equal(kimi.maxTokens, 2400, 'B2 删掉 kimi 800→1000 后仍由 v2 迁到 2400');
+    assert.equal(ag.kind, 'cli');
+    assert.equal(ag.timeoutMs, 900000, 'B2 删掉 !ag.timeoutMs→300000 后仍由 v5 迁到 900000');
+    assert.equal(ag.appPath, undefined);
+    assert.equal(codex.timeoutMs, 600000);
+    assert.equal(snap1.rooms[0].contextLimit, 4);
+    assert.equal(snap1.rooms[0].semanticRecall, true);
+    assert.equal(gem.providerId, 'gemini_web');
+    assert.ok(gem.description.length <= 80);
+    assert.equal(gem.adminStatus, 'offline');
+    assert.equal(gem.status, 'offline');
+
+    const disk1 = await readFile(join(dir, 'state.json'), 'utf8');
+    const diskGem = JSON.parse(disk1).agents.find((a) => a.id === 'agt_gemini');
+    assert.equal('status' in diskGem, false, 'state.json 盘上不应残留 status 字段');
+
+    // Run 2: 重载必须严格幂等（内存与磁盘均一致）
+    const store2 = createStore(dir);
+    const snap2 = await store2.snapshot();
+    assert.deepEqual(snap2, snap1);
+    const disk2 = await readFile(join(dir, 'state.json'), 'utf8');
+    assert.equal(disk2, disk1);
+
+    // Run 3: 升级完成后用户主动调回 semanticRecall=false（经 API）及 contextLimit=6（改盘），
+    // 重载时不再被一次性迁移覆盖
+    await store2.updateRoomSettings({ semanticRecall: false });
+    const raw3 = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8'));
+    raw3.rooms[0].contextLimit = 6;
+    await writeFile(join(dir, 'state.json'), JSON.stringify(raw3, null, 2), 'utf8');
+    const store3 = createStore(dir);
+    const snap3 = await store3.snapshot();
+    assert.equal(snap3.rooms[0].contextLimit, 6);
+    assert.equal(snap3.rooms[0].semanticRecall, false);
+  } finally {
+    if (prevGlmModel === undefined) delete process.env.GLM_MODEL;
+    else process.env.GLM_MODEL = prevGlmModel;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// MARK:C3-test — buildSpawnSpec / parseCloseResult 覆盖三套 CLI 方言纯函数行为。
+test('C3: buildSpawnSpec and parseCloseResult handle gemini-web, agy, and codex dialects', () => {
+  const gSpec = buildSpawnSpec({
+    provider: { cliStyle: 'gemini-web', scriptPath: 'D:/s.mjs', port: 9333, timeoutMs: 120000, command: 'node' },
+    prompt: 'hello', effectiveCwd: 'D:/work', effectiveModel: 'gemini-web',
+  });
+  assert.equal(gSpec.style, 'gemini-web');
+  assert.equal(gSpec.spawnOpts.shell, false);
+  assert.equal(gSpec.stdinText, 'hello');
+  assert.ok(gSpec.args.includes('--port') && gSpec.args.includes('9333'));
+
+  const aSpec = buildSpawnSpec({
+    provider: { cliStyle: 'agy', command: 'C:/agy.exe' },
+    prompt: 'audit', cwd: 'D:/proj', effectiveCwd: 'D:/proj', effectiveModel: 'gemini-4-neon-high',
+  });
+  assert.equal(aSpec.style, 'agy');
+  assert.equal(aSpec.stdinText, null);
+  assert.deepEqual(aSpec.args.slice(-2), ['--print', 'audit']);
+  assert.ok(aSpec.args.includes('--add-dir'));
+
+  const cSpec = buildSpawnSpec({
+    provider: { command: 'C:/Program Files/codex.cmd' },
+    prompt: 'fix', effectiveCwd: 'D:/proj', effectiveModel: 'deepseek-v4-pro',
+  });
+  assert.equal(cSpec.style, 'codex');
+  assert.equal(cSpec.command, '"C:/Program Files/codex.cmd"');
+  assert.equal(cSpec.spawnOpts.shell, true);
+  assert.equal(cSpec.stdinText, 'fix\n');
+
+  const gParsed = parseCloseResult({ style: 'gemini-web', code: 0, out: 'log\n{"ok":true,"text":"answer"}', model: 'gemini-web' });
+  assert.equal(gParsed.ok, true);
+  assert.equal(gParsed.status, 'done');
+  assert.equal(gParsed.text, 'answer');
+
+  const gUnconf = parseCloseResult({ style: 'gemini-web', code: 2, out: '', err: 'not logged in', model: 'gemini-web' });
+  assert.equal(gUnconf.status, 'unconfigured');
+
+  const stopped = parseCloseResult({ style: 'agy', code: 1, out: 'partial', model: 'm', killedByStop: true });
+  assert.equal(stopped.status, 'stopped');
 });
