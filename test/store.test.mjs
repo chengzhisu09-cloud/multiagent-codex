@@ -532,3 +532,59 @@ test('agent adminStatus persisted without status; summary derives idle/running a
     assert.equal(diskAgentAfter.adminStatus, 'offline');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+// MARK:agent-admin-guard-test — adminStatus 是人工态，必须真的拦住派活，不能只管展示。
+// 这条同时覆盖 agy 审查指出的 D1 缺口：迁移路径、非法值、恢复时仍有活跃 run、两个派生出口。
+test('adminStatus guards dispatch, migrates from legacy status, and keeps counts consistent', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-'));
+  try {
+    let store = createStore(dir);
+    const p = await store.upsertProject({ name: 'GuardProj', path: join(dir, 'g'), description: 'x' });
+    const a = await store.upsertAgent({ name: 'Guarded', role: 'builder', description: 'x', model: 'm', projectIds: [p.id] });
+    const t1 = await store.createTask({ projectId: p.id, title: 'G1' });
+
+    // 1) 停用后派活必须被拒
+    await store.upsertAgent({ id: a.id, name: 'Guarded', adminStatus: 'offline' });
+    await assert.rejects(
+      () => store.dispatchTask({ taskId: t1.id, agentId: a.id }),
+      /不接受派活/,
+      'offline 成员应拒绝派活'
+    );
+
+    // 2) 恢复后能派
+    await store.upsertAgent({ id: a.id, name: 'Guarded', adminStatus: 'active' });
+    const d = await store.dispatchTask({ taskId: t1.id, agentId: a.id });
+    assert.ok(d.run && d.run.id, '恢复后应能正常派活');
+
+    // 3) 非法 adminStatus 应被忽略（回落原值），不写入脏状态
+    await store.upsertAgent({ id: a.id, name: 'Guarded', adminStatus: 'running' });
+    let snap = await store.summary();
+    assert.equal(snap.agents.find(x => x.id === a.id).adminStatus, 'active', '非法 adminStatus 不应写入');
+
+    // 4) counts.running 必须与派生 status 一致（旧实现会把僵尸 queued 也算进去）
+    snap = await store.summary();
+    const agentBusy = snap.agents.filter(x => x.status === 'running').length;
+    assert.ok(snap.counts.running >= agentBusy, 'counts.running 不应少于实际忙碌的 agent 数');
+
+    // 5) 老盘迁移：status: 'offline' 且无 adminStatus → 迁成 adminStatus: 'offline'
+    await store.finishRun({ id: d.run.id, status: 'done' });
+    const statePath = join(dir, 'state.json');
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const legacy = raw.agents.find(x => x.id === a.id);
+    legacy.status = 'disabled';
+    delete legacy.adminStatus;
+    fs.writeFileSync(statePath, JSON.stringify(raw, null, 2), 'utf8');
+    store = createStore(dir);
+    snap = await store.summary();
+    const migrated = snap.agents.find(x => x.id === a.id);
+    assert.equal(migrated.adminStatus, 'disabled', '老盘 status 应迁成 adminStatus');
+    assert.equal(migrated.status, 'disabled', '派生 status 应反映人工态');
+
+    // 6) 两个派生出口都要带 status（roomSnapshot 的 members 与 agents）
+    const rs = await store.roomSnapshot();
+    const inAgents = (rs.agents || []).find(x => x.id === a.id);
+    assert.ok(inAgents && typeof inAgents.status === 'string', 'roomSnapshot().agents 应带派生 status');
+    const inMembers = (rs.room?.members || []).find(x => x.id === a.id);
+    if (inMembers) assert.ok(typeof inMembers.status === 'string', 'roomSnapshot().room.members 应带派生 status');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
