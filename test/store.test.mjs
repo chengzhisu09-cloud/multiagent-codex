@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access, readdir } from 'node:fs/promises';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION } from '../lib/store.js';
-import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
+import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
 import { createRoomLock, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
@@ -1153,5 +1153,228 @@ test('perf-3: env probe cache honors 30s TTL, DSH_NO_ENV_CACHE=1 bypass, and nev
     assert.equal(existsCalls, 3);
   } finally {
     clearEnvProbeCache();
+  }
+});
+
+// MARK:c2-recovery-tests — 补齐 load 损坏恢复、reconcileOnStartup 边界、archiveOldMessages 失败重试与 B2/B3 收敛契约单测。
+test('C2-1: load() recovers corrupted state.json from newest valid backup by mtime and resets only when all backups invalid', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-c2-recover-'));
+  const dirReset = await mkdtemp(join(tmpdir(), 'dsh-multiagent-c2-reset-'));
+  try {
+    const readEvents = async (baseDir) => {
+      try {
+        const raw = await readFile(join(baseDir, 'events.jsonl'), 'utf8');
+        return raw.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      } catch { return []; }
+    };
+
+    const s0 = createStore(dir);
+    await s0.upsertProject({ name: 'OldBackupProj', path: join(dir, 'old') });
+    const oldStateRaw = await readFile(join(dir, 'state.json'), 'utf8');
+    const bakOld = join(dir, 'state.json.bak-old');
+    await writeFile(bakOld, oldStateRaw, 'utf8');
+
+    await s0.upsertProject({ name: 'NewBackupProj', path: join(dir, 'new') });
+    const newStateRaw = await readFile(join(dir, 'state.json'), 'utf8');
+    const bakNew = join(dir, 'state.json.bak-new');
+    await writeFile(bakNew, newStateRaw, 'utf8');
+
+    // 最新 mtime 但结构无效的 .broken-* 必须被跳过，由次新的合法 .bak-new 恢复
+    const badBroken = join(dir, 'state.json.broken-newest');
+    await writeFile(badBroken, '{}', 'utf8');
+    const baseMs = Date.now();
+    await utimes(bakOld, (baseMs - 60000) / 1000, (baseMs - 60000) / 1000);
+    await utimes(bakNew, (baseMs - 10000) / 1000, (baseMs - 10000) / 1000);
+    await utimes(badBroken, (baseMs - 1000) / 1000, (baseMs - 1000) / 1000);
+
+    await writeFile(join(dir, 'state.json'), '{not valid json', 'utf8');
+
+    const s1 = createStore(dir);
+    const snap = await s1.summary();
+    assert.ok(snap.projects.some((p) => p.name === 'NewBackupProj'), '应按 mtime 从最新合法备份恢复');
+    const files = await readdir(dir);
+    assert.ok(files.some((f) => /^state\.json\.broken-\d+$/.test(f)), '损坏的主文件应保留 .broken-<ts> 证据');
+    const evts = await readEvents(dir);
+    const recEvt = evts.find((e) => e.kind === 'state.recovered');
+    assert.ok(recEvt, '应记录 state.recovered 事件');
+    assert.equal(recEvt.from, 'state.json.bak-new');
+
+    // 所有备份都损坏时退回 defaultState 并记录 state.reset
+    await writeFile(join(dirReset, 'state.json'), '{corrupt', 'utf8');
+    await writeFile(join(dirReset, 'state.json.bak-1'), 'null', 'utf8');
+    const sReset = createStore(dirReset);
+    const resetSnap = await sReset.summary();
+    assert.ok(resetSnap.projects.length >= 2);
+    const resetEvts = await readEvents(dirReset);
+    assert.ok(resetEvts.some((e) => e.kind === 'state.reset'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(dirReset, { recursive: true, force: true });
+  }
+});
+
+test('C2-2: reconcileOnStartup() settles running/stopping once, preserves pending/done, and skips noop write', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-c2-reconcile-'));
+  try {
+    const store = createStore(dir);
+    const countEvents = async () => {
+      try {
+        const raw = await readFile(join(dir, 'events.jsonl'), 'utf8');
+        return raw.trim().split('\n').filter(Boolean).length;
+      } catch { return 0; }
+    };
+
+    const mRun = await store.appendRoomMessage({ kind: 'agent', agentId: 'agt_codex', text: '执行中…', status: 'running', round: 1 });
+    const mPend = await store.appendRoomMessage({ kind: 'agent', agentId: 'agt_gemini', text: '桥接等待', status: 'pending', prompt: 'keep-me', round: 1 });
+    const mDone = await store.appendRoomMessage({ kind: 'agent', agentId: 'agt_qwen', text: '已完成', status: 'done', round: 1 });
+    await store.setRoomRun({ id: 'orch_c2', status: 'running', round: 1, maxRounds: 2, agentIds: ['agt_codex'] });
+
+    const e0 = await countEvents();
+    const r1 = await store.reconcileOnStartup();
+    assert.equal(r1.fixed, 1);
+    assert.equal(r1.orch, true);
+    assert.equal((await countEvents()) - e0, 1, '启动收口应合并为单次原子 mutate');
+
+    const snap = await store.roomSnapshot();
+    const byId = (id) => snap.room.messages.find((m) => m.id === id);
+    assert.equal(byId(mRun.id).status, 'failed');
+    assert.match(byId(mRun.id).text, /进程重启/);
+    assert.equal(byId(mPend.id).status, 'pending', '桥接 pending 消息绝不能被收口覆盖');
+    assert.equal(byId(mDone.id).status, 'done');
+    assert.equal(snap.room.orch.status, 'interrupted');
+    assert.ok(snap.room.orch.endedAt);
+
+    // 幂等再跑一次：无残留运行态时必须跳过空写盘
+    const e1 = await countEvents();
+    const r2 = await store.reconcileOnStartup();
+    assert.deepEqual(r2, { fixed: 0, orch: false });
+    assert.equal(await countEvents(), e1, '干净状态再次 reconcileOnStartup 不应写盘');
+
+    // stopping 状态也应被收口，done 状态则保持不变且不写盘
+    await store.setRoomRun({ id: 'orch_c2_stop', status: 'stopping', round: 1, maxRounds: 2 });
+    const r3 = await store.reconcileOnStartup();
+    assert.deepEqual(r3, { fixed: 0, orch: true });
+    await store.setRoomRun({ id: 'orch_c2_done', status: 'done', round: 2, maxRounds: 2, endedAt: new Date().toISOString() });
+    const e2 = await countEvents();
+    const r4 = await store.reconcileOnStartup();
+    assert.deepEqual(r4, { fixed: 0, orch: false });
+    assert.equal(await countEvents(), e2, '已结束的 orch 不应触发写盘');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('C2-3: archiveOldMessages() rolls back atomically on archive write error and succeeds on retry', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-c2-archive-retry-'));
+  try {
+    const countEvents = async () => {
+      try {
+        const raw = await readFile(join(dir, 'events.jsonl'), 'utf8');
+        return raw.trim().split('\n').filter(Boolean).length;
+      } catch { return 0; }
+    };
+
+    const s0 = createStore(dir);
+    await s0.appendRoomMessages([
+      { kind: 'user', text: 'old-1', status: 'done' },
+      { kind: 'agent', agentId: 'agt_codex', text: 'old-2', status: 'done' },
+      { kind: 'agent', agentId: 'agt_qwen', text: 'old-3', status: 'done' },
+      { kind: 'user', text: 'fresh-4', status: 'done' },
+    ]);
+
+    // 将前 3 条回溯到 30 天前
+    const statePath = join(dir, 'state.json');
+    const raw = JSON.parse(await readFile(statePath, 'utf8'));
+    const oldIso = new Date(Date.now() - 30 * 86400_000).toISOString();
+    for (let i = 0; i < 3; i++) raw.rooms[0].messages[i].createdAt = oldIso;
+    await writeFile(statePath, JSON.stringify(raw, null, 2), 'utf8');
+
+    // 在 archive 路径放置同名普通文件，制造 mkdir(archiveDir) 必败（跨平台稳定触发失败）
+    const blocker = join(dir, 'archive');
+    await writeFile(blocker, 'block-archive-dir', 'utf8');
+
+    const store = createStore(dir);
+    await store.load();
+    const e0 = await countEvents();
+
+    await assert.rejects(() => store.archiveOldMessages({ keepDays: 7, keepCount: 200 }));
+    assert.equal(await countEvents(), e0, '归档写入失败时 mutate 必须回滚且不记 room.archive 事件');
+    const afterFail = await store.roomSnapshot();
+    assert.equal(afterFail.room.messages.length, 4, '失败回滚后原 4 条消息必须完好保留');
+
+    // 移除阻塞文件后重试，应一次落盘完成归档且不丢消息
+    await rm(blocker, { force: true });
+    const retried = await store.archiveOldMessages({ keepDays: 7, keepCount: 200 });
+    assert.equal(retried.archived, 3);
+    assert.equal(retried.files.length, 1);
+    assert.equal((await countEvents()) - e0, 1, '重试成功应仅新增 1 次 room.archive 写盘');
+    const afterOk = await store.roomSnapshot();
+    assert.equal(afterOk.room.messages.length, 1);
+    assert.equal(afterOk.room.messages[0].text, 'fresh-4');
+    const archivedLines = (await readFile(join(dir, 'archive', retried.files[0]), 'utf8')).trim().split('\n').filter(Boolean);
+    assert.equal(archivedLines.length, 3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('C2-4: resolveProviderRunability, resolveTimeoutMs fallbacks, and 2-member 2-proposal write count', async () => {
+  // B2: 三层收敛的可用性判据校验
+  const provs = [
+    { id: 'dsh', kind: 'dsh' },
+    { id: 'cli_ok', kind: 'cli', command: process.execPath },
+    { id: 'cli_missing', kind: 'cli', command: 'Z:\\definitely-not-found-cli.exe' },
+    { id: 'api_off', kind: 'api', apiKeyEnv: 'DSH_TEST_UNSET_KEY_99999' },
+    { id: 'app_bridge', kind: 'app', appPath: process.execPath },
+    { id: 'web_bridge', kind: 'web', url: 'https://example.com' },
+  ];
+  assert.equal(resolveProviderRunability({ id: 'agt_lead', providerId: 'dsh' }, null, provs).canRun, true);
+  assert.equal(resolveProviderRunability({ id: 'a1', providerId: 'cli_ok' }, null, provs).canRun, true);
+  assert.equal(resolveProviderRunability({ id: 'a2', providerId: 'cli_missing' }, null, provs).canRun, false);
+  assert.equal(resolveProviderRunability({ id: 'a2', providerId: 'cli_missing' }, null, provs).reason, 'missing');
+  assert.equal(resolveProviderRunability({ id: 'a3', providerId: 'api_off' }, null, provs).canRun, false);
+  assert.equal(resolveProviderRunability({ id: 'a3', providerId: 'api_off' }, null, provs).reason, 'unconfigured');
+  assert.equal(resolveProviderRunability({ id: 'a4', providerId: 'app_bridge' }, null, provs).canRun, false);
+  assert.equal(resolveProviderRunability({ id: 'a4', providerId: 'app_bridge' }, null, provs).kind, 'app');
+  assert.equal(resolveProviderRunability({ id: 'a5', providerId: 'web_bridge' }, null, provs).canRun, false);
+  assert.equal(resolveProviderRunability({ id: 'a5', providerId: 'web_bridge' }, null, provs).kind, 'web');
+
+  // B3: 四层超时优先级与各自独立 fallback（不得被统一）
+  assert.equal(resolveTimeoutMs({ timeoutMs: 45000, provider: { timeoutMs: 300000 }, fallback: 180000 }), 45000);
+  assert.equal(resolveTimeoutMs({ timeoutMs: 0, provider: { timeoutMs: 300000 }, fallback: 180000 }), 300000);
+  assert.equal(resolveTimeoutMs({ timeoutMs: 0, provider: {}, fallback: 180000 }), 180000);
+  assert.equal(resolveTimeoutMs({ timeoutMs: 0, provider: {}, fallback: 120000 }), 120000);
+  assert.equal(resolveTimeoutMs({ timeoutMs: 0, provider: {}, fallback: 60000 }), 60000);
+
+  // 验收基线：2 成员 2 提案一次并行召集（不含总结 4 次写盘，含总结 5 次写盘，不得退化回 9 次）
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-c2-writes-'));
+  try {
+    const store = createStore(dir);
+    await store.load();
+    const countEvents = async () => {
+      try {
+        const raw = await readFile(join(dir, 'events.jsonl'), 'utf8');
+        return raw.trim().split('\n').filter(Boolean).length;
+      } catch { return 0; }
+    };
+    const e0 = await countEvents();
+    await store.appendRoomMessage({ kind: 'user', text: '发起讨论', status: 'done', round: 1 });
+    const placeholders = await store.appendRoomMessages([
+      { kind: 'agent', agentId: 'agt_codex', text: '运行中', status: 'running', round: 1 },
+      { kind: 'agent', agentId: 'agt_qwen', text: '运行中', status: 'running', round: 1 },
+    ]);
+    await store.completeRoomMessage({
+      id: placeholders[0].id, status: 'done', text: '成员1完成',
+      proposalItems: [{ title: '提案1', kind: 'change', createdBy: 'agt_codex' }],
+    });
+    await store.completeRoomMessage({
+      id: placeholders[1].id, status: 'done', text: '成员2完成',
+      proposalItems: [{ title: '提案2', kind: 'change', createdBy: 'agt_qwen' }],
+    });
+    assert.equal((await countEvents()) - e0, 4, '2 成员 2 提案不含总结应保持 4 次写盘');
+    await store.summarizeRoom({});
+    assert.equal((await countEvents()) - e0, 5, '2 成员 2 提案含总结应保持 5 次写盘');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
