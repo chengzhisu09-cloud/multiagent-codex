@@ -445,24 +445,28 @@ test('agent.status is derived: dispatch does not pin running, stale queued does 
     const t1 = await store.createTask({ projectId: p.id, title: 'D1' });
     const d1 = await store.dispatchTask({ taskId: t1.id, agentId: a.id });
 
-    // 1) 派活本身不把 agent 钉成 running —— 只是排队，还没开跑
+    // 1) 派活不把 running 写死在盘上（state.json 无 status 字段），出口按活跃 run 派生为 running
+    const statePath = join(dir, 'state.json');
+    const rawAfterDispatch = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const diskAgent = rawAfterDispatch.agents.find((x) => x.id === a.id);
+    assert.equal('status' in diskAgent, false, 'state.json 不应持久化 status 字段');
+    assert.equal(diskAgent.adminStatus, 'active');
     let snap = await store.summary();
-    assert.notEqual(snap.agents.find((x) => x.id === a.id).status, 'running',
-      'dispatch 不应把 agent 乐观置为 running');
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'running',
+      '新鲜 queued run 应由出口派生为 running');
 
     // 2) 造一条陈旧 queued（40 分钟前），模拟"派了但一直没人执行"
-    const statePath = join(dir, 'state.json');
     const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     const old = new Date(Date.now() - 40 * 60 * 1000).toISOString();
     for (const r of raw.runs) { r.createdAt = old; r.updatedAt = old; }
     for (const ag of raw.agents) { if (ag.id === a.id) { ag.status = 'running'; ag.updatedAt = old; } }
     fs.writeFileSync(statePath, JSON.stringify(raw, null, 2), 'utf8');
 
-    // 3) 重新 load：自愈应把"标着 running 但没有活跃 run"的 agent 改回 idle
+    // 3) 重新 load：迁移删掉残留 status，且陈旧 queued 不算活跃，派生 status 应为 idle
     store = createStore(dir);
     snap = await store.summary();
     assert.equal(snap.agents.find((x) => x.id === a.id).status, 'idle',
-      '陈旧 queued 不应让 agent 永久停在 running，load 应自愈');
+      '陈旧 queued 不应让 agent 永久停在 running，派生 status 应回 idle');
 
     // 4) 陈旧 queued 不影响 finishRun：补收尾后仍是 idle（而不是被僵尸 queued 拖住）
     await store.finishRun({ id: d1.run.id, status: 'done' });
@@ -479,5 +483,52 @@ test('agent.status is derived: dispatch does not pin running, stale queued does 
     snap = await store.summary();
     assert.equal(snap.agents.find((x) => x.id === a.id).status, 'running',
       '新排队的 run 仍算活跃，多 run 语义要保持');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// MARK:agent-admin-status — 拆分存盘 adminStatus 与派生 status，彻底消除手工同步死锁。
+test('agent adminStatus persisted without status; summary derives idle/running and respects offline override', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-admin-'));
+  try {
+    const store = createStore(dir);
+    const p = await store.upsertProject({ name: 'AdminProj', path: join(dir, 'p') });
+    const a = await store.upsertAgent({ name: 'Worker', role: 'builder', projectIds: [p.id] });
+
+    // 1) 新建 agent 后 state.json 里没有 status 字段，只有 adminStatus
+    const statePath = join(dir, 'state.json');
+    const disk = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const diskAgent = disk.agents.find((x) => x.id === a.id);
+    assert.equal(Object.prototype.hasOwnProperty.call(diskAgent, 'status'), false);
+    assert.equal(diskAgent.adminStatus, 'active');
+    assert.equal(disk.agents.every((x) => !Object.prototype.hasOwnProperty.call(x, 'status') && typeof x.adminStatus === 'string'), true);
+
+    // 2) dispatch + finishRun 后，summary() 返回的 agent.status 在 idle / running 之间正确切换
+    let snap = await store.summary();
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'idle');
+
+    const t1 = await store.createTask({ projectId: p.id, title: 'T1' });
+    const d1 = await store.dispatchTask({ taskId: t1.id, agentId: a.id });
+    assert.equal(d1.agent.status, 'running');
+    snap = await store.summary();
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'running');
+
+    await store.finishRun({ id: d1.run.id, status: 'done' });
+    snap = await store.summary();
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'idle');
+
+    // 3) 手动设 adminStatus='offline' 后，即使有活跃 run，summary 返回的 status 也是 'offline'（人工态优先）
+    const t2 = await store.createTask({ projectId: p.id, title: 'T2' });
+    await store.dispatchTask({ taskId: t2.id, agentId: a.id });
+    await store.upsertAgent({ id: a.id, name: 'Worker', adminStatus: 'offline' });
+    snap = await store.summary();
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'offline');
+    const rsnap = await store.roomSnapshot();
+    assert.equal(rsnap.agents.find((x) => x.id === a.id).status, 'offline');
+
+    // 磁盘仍无 status 字段
+    const diskAfter = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const diskAgentAfter = diskAfter.agents.find((x) => x.id === a.id);
+    assert.equal(Object.prototype.hasOwnProperty.call(diskAgentAfter, 'status'), false);
+    assert.equal(diskAgentAfter.adminStatus, 'offline');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
