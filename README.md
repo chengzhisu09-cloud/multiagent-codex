@@ -272,20 +272,22 @@ codex --version
 | :--- | :--- | :--- |
 | `GET` | `/api/state` | 全量状态（面板只拉这一个接口） |
 | `GET` | `/api/room` | 会议室快照 |
-| `POST` | `/api/room/send` | 发消息并派发，参数：`{ text, agentIds, projectId, riskAccepted }` |
+| `POST` | `/api/room/send` | 发消息并派发，参数：`{ text, agentIds, projectId }`（不传 `agentIds` 默认走 `autoMemberIds`） |
 | `POST` | `/api/room/orchestrate` | 自动多轮讨论 |
 | `POST` | `/api/room/orchestrate/stop` | 硬停止，杀整棵进程树 |
 | `POST` | `/api/project` | 新建或更新工程（传 `status: "archived"` 归档） |
 | `POST` | `/api/phase` | 新建阶段 |
 | `POST` | `/api/agent` | 新建或更新 agent（全量覆盖，必须带齐原字段） |
-| `POST` | `/api/task/dispatch` | 派发任务（必须传 `riskAccepted: true`） |
+| `POST` | `/api/task/dispatch` | 派发单点任务并由后台执行器自动运行（并发上限 2，不占圆桌锁） |
+
+> 工程纪律说明：影响评估 / 回滚路径 / 独立工程日志由 `AGENTS.md` 与注入提示词的 `RISK_PROTOCOL` 约束，HTTP / MCP 接口不再做形式化的 `riskAccepted` 参数校验（调用方无需再传，传了亦忽略）。
 
 调用示例：
 
 ```bash
 curl -X POST "$DSH_HOST/dsh-multiagent/api/room/send" \
   -H "Content-Type: application/json" \
-  -d '{"text":"核对 README 中的参数说明","agentIds":["dsh"],"projectId":"proj_xxx","riskAccepted":true}'
+  -d '{"text":"核对 README 中的参数说明","agentIds":["agt_codex"],"projectId":"proj_xxx"}'
 ```
 
 ---

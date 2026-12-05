@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION } from '../lib/store.js';
 import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
-import { createRoomLock, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
+import { createRoomLock, createTaskExecutor, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-'));
@@ -1377,4 +1377,163 @@ test('C2-4: resolveProviderRunability, resolveTimeoutMs fallbacks, and 2-member 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('Fix1: createTaskExecutor enforces concurrency=2, re-checks adminStatus, converges failures, and stays independent of roomLock', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-fix1-exec-'));
+  try {
+    const store = createStore(dir);
+    const p = await store.upsertProject({ name: 'ExecDemo', path: join(dir, 'proj') });
+    const a1 = await store.upsertAgent({ name: 'Worker1', role: 'builder', providerId: 'codex', projectIds: [p.id] });
+    const a2 = await store.upsertAgent({ name: 'Worker2', role: 'builder', providerId: 'codex', projectIds: [p.id] });
+    const a3 = await store.upsertAgent({ name: 'Worker3', role: 'builder', providerId: 'codex', projectIds: [p.id] });
+    const aBridge = await store.upsertAgent({ name: 'BridgeOne', role: 'external', providerId: 'muse', projectIds: [p.id] });
+
+    const t1 = await store.createTask({ projectId: p.id, title: 'Task 1 (done)' });
+    const t2 = await store.createTask({ projectId: p.id, title: 'Task 2 (fail)' });
+    const t3 = await store.createTask({ projectId: p.id, title: 'Task 3 (disabled while queued)' });
+    const t4 = await store.createTask({ projectId: p.id, title: 'Task 4 (bridge fail)' });
+
+    const d1 = await store.dispatchTask({ taskId: t1.id, agentId: a1.id });
+    const d2 = await store.dispatchTask({ taskId: t2.id, agentId: a2.id });
+    const d3 = await store.dispatchTask({ taskId: t3.id, agentId: a3.id });
+    const d4 = await store.dispatchTask({ taskId: t4.id, agentId: aBridge.id });
+
+    // 圆桌锁已被占满，单点执行器必须完全不受影响
+    const roomLock = createRoomLock();
+    const heldRoom = roomLock.acquire('serial', null);
+    assert.ok(heldRoom);
+
+    let inFlight = 0;
+    let peak = 0;
+    const calledAgents = [];
+    const gates = [];
+
+    const executor = createTaskExecutor({
+      store,
+      maxConcurrent: 2,
+      resolveTimeoutMs,
+      resolveProviderRunability: (agent, provider) => {
+        if (agent.id === aBridge.id) {
+          return { canRun: false, kind: 'web', reason: 'bridge', status: 'bridge', isDsh: false, provider };
+        }
+        return { canRun: true, kind: 'cli', reason: '', status: 'ready', isDsh: false, provider: { id: 'codex', kind: 'cli', command: 'codex', model: 'mock-m' } };
+      },
+      askDshLead: async () => ({ ok: false, error: 'unexpected dsh' }),
+      runProvider: async ({ agent }) => {
+        calledAgents.push(agent.id);
+        inFlight++;
+        if (inFlight > peak) peak = inFlight;
+        await new Promise((resolve) => gates.push(resolve));
+        inFlight--;
+        if (agent.id === a2.id) return { ok: false, status: 'failed', text: '', error: 'boom-exit-1' };
+        return { ok: true, status: 'done', model: 'mock-m', text: 'completed ' + agent.name };
+      },
+    });
+
+    executor.enqueue(d1);
+    executor.enqueue(d2);
+    executor.enqueue(d3);
+    executor.enqueue(d4);
+
+    // 等前两个进入 runProvider
+    for (let i = 0; i < 40 && gates.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(peak, 2, '并发上限应严格等于 2');
+    assert.equal(executor.stats().activeCount, 2);
+    assert.equal(executor.stats().queuedCount, 2);
+
+    // 排队期间把 a3 停用：二次校验应拦下它，绝不调用 runProvider，且 run 收口为 failed
+    await store.upsertAgent({ id: a3.id, name: a3.name, adminStatus: 'offline' });
+
+    // 放行前两个任务
+    while (gates.length) gates.shift()();
+    await executor.whenIdle();
+
+    assert.equal(peak, 2, '全程峰值并发不得超过 2');
+    assert.ok(!calledAgents.includes(a3.id), '排队期间停用的 agent 不得被调用 runProvider');
+    assert.ok(!calledAgents.includes(aBridge.id), '不可自动运行的桥接 agent 不得滞留 queued');
+    assert.equal(roomLock.mode, 'serial', '单点执行不得释放或影响圆桌 roomLock');
+    heldRoom.release();
+
+    const snap = await store.snapshot();
+    const runById = (id) => snap.runs.find((r) => r.id === id);
+    const taskById = (id) => snap.tasks.find((t) => t.id === id);
+
+    assert.equal(runById(d1.run.id).status, 'done');
+    assert.match(runById(d1.run.id).result, /completed Worker1/);
+    assert.equal(taskById(t1.id).status, 'review');
+
+    assert.equal(runById(d2.run.id).status, 'failed');
+    assert.match(runById(d2.run.id).result, /boom-exit-1/);
+    assert.equal(taskById(t2.id).status, 'blocked');
+
+    assert.equal(runById(d3.run.id).status, 'failed');
+    assert.match(runById(d3.run.id).result, /adminStatus=offline/);
+    assert.equal(taskById(t3.id).status, 'blocked');
+
+    assert.equal(runById(d4.run.id).status, 'failed');
+    assert.match(runById(d4.run.id).result, /不可自动运行/);
+    assert.equal(taskById(t4.id).status, 'blocked');
+
+    assert.equal(snap.runs.filter((r) => r.status === 'queued').length, 0, '任何 run 都不应滞留在 queued');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Fix2: ui-client default send uses active autoMemberIds, manual click adds agy, and resets after send', async () => {
+  const uiSrc = await readFile(new URL('../lib/ui-client.js', import.meta.url), 'utf8');
+  assert.match(uiSrc, /MARK:default-auto-members/);
+  assert.ok(!uiSrc.includes("querySelectorAll('.room-member:checked')"), 'sendRoom/autoDiscuss 不应再按 .room-member:checked 全带');
+
+  // 从 ui-client.js 源码直接提取并执行真实的 resolveRoomTargetAgentIds 逻辑
+  const fnMatch = uiSrc.match(/const isAgentAdminActive[\s\S]*?function resolveRoomTargetAgentIds\(room\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(fnMatch, '应能在 ui-client.js 中定位 resolveRoomTargetAgentIds');
+
+  const agentsList = [
+    { id: 'agt_lead', name: 'DSH lead', adminStatus: 'active' },
+    { id: 'agt_codex', name: 'Codex', adminStatus: 'active' },
+    { id: 'agt_antigravity', name: 'Antigravity', adminStatus: 'active' },
+    { id: 'agt_gemini', name: 'Gemini', adminStatus: 'active' },
+    { id: 'agt_off', name: 'OfflineBot', adminStatus: 'offline' },
+  ];
+  const room = {
+    memberAgentIds: ['agt_lead', 'agt_antigravity', 'agt_codex', 'agt_gemini', 'agt_off'],
+    autoMemberIds: ['agt_lead', 'agt_codex', 'agt_off'],
+  };
+  const uiState = { selectedMemberIds: null, memberSelectionTouched: false };
+  const state = { rooms: [room], agents: agentsList };
+  const agentOf = (id) => agentsList.find((a) => a.id === id);
+
+  const resolve = new Function('uiState', 'state', 'agentOf', fnMatch[0] + '\nreturn resolveRoomTargetAgentIds;')(uiState, state, agentOf);
+
+  // 1. 未点成员卡：只带 autoMemberIds 且过滤掉 adminStatus !== 'active'
+  assert.deepEqual(resolve(room), ['agt_lead', 'agt_codex']);
+
+  // 2. 用户手动点击 agt_antigravity（加入本轮）
+  const cur = new Set(resolve(room));
+  cur.add('agt_antigravity');
+  uiState.selectedMemberIds = Array.from(cur);
+  uiState.memberSelectionTouched = true;
+  assert.deepEqual(resolve(room), ['agt_lead', 'agt_codex', 'agt_antigravity']);
+
+  // 3. 即使用户已选列表里某个成员随后变为 disabled/offline，也会被过滤
+  uiState.selectedMemberIds = ['agt_lead', 'agt_antigravity', 'agt_off'];
+  assert.deepEqual(resolve(room), ['agt_lead', 'agt_antigravity']);
+
+  // 4. 发出后重置，下一轮自动回到 autoMemberIds
+  uiState.memberSelectionTouched = false;
+  uiState.selectedMemberIds = null;
+  assert.deepEqual(resolve(room), ['agt_lead', 'agt_codex']);
+});
+
+test('Fix3: Option B removes rubber-stamp riskAccepted gate from HTTP/MCP/UI', async () => {
+  const indexSrc = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8');
+  const uiSrc = await readFile(new URL('../lib/ui-client.js', import.meta.url), 'utf8');
+  assert.ok(!/riskAccepted\s*!==\s*true/.test(indexSrc), 'index.js 不应保留形式化的 riskAccepted !== true 门禁');
+  assert.match(indexSrc, /MARK:risk-discipline-explicit/);
+  assert.ok(!uiSrc.includes('riskAccepted:'), 'ui-client.js 不应再硬编码发送 riskAccepted:true');
+  assert.ok(!uiSrc.includes('id="d-risk"'), 'ui-client.js 任务派发弹窗不应保留无意义勾选框');
 });
