@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION } from '../lib/store.js';
-import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, buildSpawnSpec, parseCloseResult, runApiProvider , killAllActive } from '../lib/providers.js';
+import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
 import { createRoomLock, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
@@ -949,4 +949,209 @@ test('runApiProvider: SSE idle-timeout reset, idle/hard timeout, manual stop, an
   assert.equal(fallbackRes.status, 'done');
   assert.equal(fallbackRes.text, 'fallback ok');
   assert.equal(fallbackRes.usage?.total_tokens, 9);
+});
+
+// MARK:perf-write-coalesce-test — 验证 1a/1b/1c 写盘合并、原子防孤儿提案、批量占位与轻量阈值判断。
+test('perf-1: write coalescing (completeRoomMessage, appendRoomMessages, shouldSummarizeRoom, handleRoomReply)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-perf1-'));
+  try {
+    const store = createStore(dir);
+    await store.load();
+    const countEvents = async () => {
+      try {
+        const raw = await readFile(join(dir, 'events.jsonl'), 'utf8');
+        return raw.trim().split('\n').filter(Boolean).length;
+      } catch { return 0; }
+    };
+
+    // 1b: 批量写入 3 条 running 占位仅写盘 1 次
+    const e0 = await countEvents();
+    const batch = await store.appendRoomMessages([
+      { kind: 'agent', agentId: 'agt_qwen', text: '正在运行 Qwen…', status: 'running', round: 1 },
+      { kind: 'agent', agentId: 'agt_glm', text: '正在运行 GLM…', status: 'running', round: 1 },
+      { kind: 'agent', agentId: 'agt_kimi', text: '正在运行 Kimi…', status: 'running', round: 1 },
+    ]);
+    assert.equal(batch.length, 3);
+    assert.equal((await countEvents()) - e0, 1, '3 条占位应合并为 1 次写盘');
+
+    // 1a: completeRoomMessage 一次 mutate 同时更新消息 + 写入 2 条提案
+    const e1 = await countEvents();
+    const done = await store.completeRoomMessage({
+      id: batch[0].id,
+      status: 'done',
+      text: '已完成审查',
+      mentions: ['agt_codex'],
+      proposalItems: [
+        { title: '合并写盘提案1', why: '减少IO', kind: 'change', createdBy: 'agt_qwen' },
+        { title: '合并写盘提案2', why: '原子性', kind: 'change', createdBy: 'agt_qwen' },
+      ],
+    });
+    assert.equal((await countEvents()) - e1, 1, '消息更新 + 2 提案应合并为 1 次写盘');
+    assert.equal(done.createdProposals.length, 2);
+    assert.deepEqual(done.message.proposals, ['合并写盘提案1', '合并写盘提案2']);
+
+    // 1a 原子性硬要求：消息不存在时抛错且不留孤儿提案；onlyIfStatus 不匹配时同样不写提案
+    await assert.rejects(
+      () => store.completeRoomMessage({
+        id: 'msg_nonexistent',
+        status: 'done',
+        text: 'bad',
+        proposalItems: [{ title: '孤儿提案X', kind: 'change' }],
+      }),
+      /room message not found/
+    );
+    const mismatch = await store.completeRoomMessage({
+      id: batch[0].id,
+      onlyIfStatus: 'running',
+      status: 'failed',
+      text: 'late',
+      proposalItems: [{ title: '孤儿提案Y', kind: 'change' }],
+    });
+    assert.equal(mismatch.createdProposals.length, 0);
+    let snap = await store.summary();
+    assert.equal(snap.proposals.length, 2, '失败与状态不匹配场景绝不产生孤儿提案');
+
+    // handleRoomReply 同样把回填 + 2 条提案合为 1 次写盘
+    const e2 = await countEvents();
+    const replyRes = await handleRoomReply({
+      store,
+      body: {
+        agentId: 'agt_gemini',
+        text: '回填内容 [[PROPOSAL]]{"title":"回填提案A","kind":"change"}[[/PROPOSAL]] [[PROPOSAL]]{"title":"回填提案B","kind":"change"}[[/PROPOSAL]]',
+      },
+    });
+    assert.equal((await countEvents()) - e2, 1, 'handleRoomReply + 2 提案应合并为 1 次写盘');
+    assert.equal(replyRes.proposals.length, 2);
+    snap = await store.summary();
+    assert.equal(snap.proposals.length, 4);
+
+    // 1c: shouldSummarizeRoom 轻量判断不写盘且准确识别阈值
+    const e3 = await countEvents();
+    const checkLow = await store.shouldSummarizeRoom();
+    assert.equal(checkLow.should, false);
+    assert.equal(checkLow.recent, 4);
+    assert.equal(checkLow.threshold, 8);
+    assert.equal(await countEvents(), e3, 'shouldSummarizeRoom 不应触发任何写盘');
+
+    await store.appendRoomMessages(Array.from({ length: 4 }, (_, i) => ({ kind: 'user', text: 'm' + i, status: 'done' })));
+    const checkHigh = await store.shouldSummarizeRoom();
+    assert.equal(checkHigh.should, true);
+    assert.equal(checkHigh.recent, 8);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// MARK:perf-fingerprint-reuse-test — 验证串行链指纹复用跳过重复扫盘，且不削弱 claim_without_diff 假跑审计。
+test('perf-2: serial fingerprint reuse avoids rescan while preserving claim_without_diff audit', async () => {
+  const dirA = await mkdtemp(join(tmpdir(), 'dsh-fp-a-'));
+  const dirB = await mkdtemp(join(tmpdir(), 'dsh-fp-b-'));
+  try {
+    await writeFile(join(dirA, 'a.js'), 'export const a = 1;\n', 'utf8');
+    await writeFile(join(dirB, 'b.js'), 'export const b = 1;\n', 'utf8');
+
+    // 成员 1 扫描 [dirA, dirB]
+    const m1After = await workspaceFingerprintMultiDetailed([dirA, dirB]);
+    assert.equal(m1After.scannedDirs, 2);
+    assert.equal(m1After.reusedDirs, 0);
+
+    // 成员 2 复用成员 1 的 afterByDir：0 次扫盘，且与全量重算哈希逐字符一致
+    const m2Before = await workspaceFingerprintMultiDetailed([dirA, dirB], { reuseByDir: m1After.byDir });
+    assert.equal(m2Before.scannedDirs, 0);
+    assert.equal(m2Before.reusedDirs, 2);
+    assert.equal(m2Before.fingerprint, await workspaceFingerprintMulti([dirA, dirB]));
+
+    // 成员 2 没改文件却声称「已修改 a.js」→ 必须触发 claim_without_diff
+    const m2AfterNoChange = await workspaceFingerprintMultiDetailed([dirA, dirB]);
+    const fakeAudit = auditAgentReply({
+      text: '已修改 a.js，完成修复。',
+      provider: { id: 'codex', kind: 'cli' },
+      projectPath: dirA,
+      projectPaths: [dirB],
+      beforeFingerprint: m2Before.fingerprint,
+      afterFingerprint: m2AfterNoChange.fingerprint,
+    });
+    assert.ok(fakeAudit.flags.includes('claim_without_diff'), '复用指纹下未改文件仍必须触发 claim_without_diff');
+
+    // 成员 3 真实改了文件 → 复用 m2AfterNoChange 后指纹变化，不误报
+    const m3Before = await workspaceFingerprintMultiDetailed([dirA], { reuseByDir: m2AfterNoChange.byDir });
+    assert.equal(m3Before.scannedDirs, 0);
+    assert.equal(m3Before.reusedDirs, 1);
+    await writeFile(join(dirA, 'a.js'), 'export const a = 2; // changed\n', 'utf8');
+    const m3After = await workspaceFingerprintMultiDetailed([dirA]);
+    const realAudit = auditAgentReply({
+      text: '已修改 a.js，完成修复。',
+      provider: { id: 'codex', kind: 'cli' },
+      projectPath: dirA,
+      beforeFingerprint: m3Before.fingerprint,
+      afterFingerprint: m3After.fingerprint,
+    });
+    assert.equal(realAudit.flags.includes('claim_without_diff'), false);
+
+    // 跨目录集合扩展：dirA 复用、仅重扫 dirB，组合哈希与全量一致
+    const mixed = await workspaceFingerprintMultiDetailed([dirA, dirB], { reuseByDir: m3After.byDir });
+    assert.equal(mixed.reusedDirs, 1);
+    assert.equal(mixed.scannedDirs, 1);
+    assert.equal(mixed.fingerprint, await workspaceFingerprintMulti([dirA, dirB]));
+  } finally {
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  }
+});
+
+// MARK:perf-env-cache-test — 验证 readWindowsEnvKeys 与 findNodeDir 的 30s TTL 缓存、DSH_NO_ENV_CACHE=1 开关与失败不锁死。
+test('perf-3: env probe cache honors 30s TTL, DSH_NO_ENV_CACHE=1 bypass, and never caches failures', () => {
+  clearEnvProbeCache();
+  try {
+    let regCalls = 0;
+    let shouldFail = true;
+    const mockExec = () => {
+      regCalls++;
+      if (shouldFail) throw new Error('transient reg failure');
+      return '    QWEN_API_KEY    REG_SZ    sk-qwen-123\r\n    GLM_API_KEY    REG_SZ    sk-glm-456\r\n';
+    };
+
+    // 1) 探测失败时绝不写空缓存，下一次调用立刻重试并拿到 API key
+    const failRes = readWindowsEnvKeys({ platform: 'win32', env: {}, nowMs: 1000, ttlMs: 30000, execFileSyncImpl: mockExec });
+    assert.deepEqual(failRes, {});
+    assert.equal(regCalls, 1);
+
+    shouldFail = false;
+    const firstOk = readWindowsEnvKeys({ platform: 'win32', env: {}, nowMs: 2000, ttlMs: 30000, execFileSyncImpl: mockExec });
+    assert.equal(firstOk.QWEN_API_KEY, 'sk-qwen-123');
+    assert.equal(firstOk.GLM_API_KEY, 'sk-glm-456');
+    assert.equal(regCalls, 2);
+
+    // 2) TTL 内命中缓存（不再调 reg），且仍按当前 env 过滤已存在键
+    const cached = readWindowsEnvKeys({ platform: 'win32', env: { QWEN_API_KEY: 'already' }, nowMs: 15000, ttlMs: 30000, execFileSyncImpl: mockExec });
+    assert.equal(cached.QWEN_API_KEY, undefined);
+    assert.equal(cached.GLM_API_KEY, 'sk-glm-456');
+    assert.equal(regCalls, 2);
+
+    // 3) 超过 30s TTL 自动重新探测
+    const expired = readWindowsEnvKeys({ platform: 'win32', env: {}, nowMs: 35000, ttlMs: 30000, execFileSyncImpl: mockExec });
+    assert.equal(expired.QWEN_API_KEY, 'sk-qwen-123');
+    assert.equal(regCalls, 3);
+
+    // 4) DSH_NO_ENV_CACHE=1 绕过缓存强制探测
+    const bypassed = readWindowsEnvKeys({ platform: 'win32', env: { DSH_NO_ENV_CACHE: '1' }, nowMs: 36000, ttlMs: 30000, execFileSyncImpl: mockExec });
+    assert.equal(bypassed.QWEN_API_KEY, 'sk-qwen-123');
+    assert.equal(regCalls, 4);
+
+    // 5) findNodeDir 缓存 + TTL + DSH_NO_ENV_CACHE=1
+    let existsCalls = 0;
+    const mockExists = () => { existsCalls++; return true; };
+    const n1 = findNodeDir({ platform: 'win32', env: {}, nowMs: 1000, ttlMs: 30000, existsSyncImpl: mockExists });
+    assert.ok(n1.length > 0);
+    assert.equal(existsCalls, 1);
+    const n2 = findNodeDir({ platform: 'win32', env: {}, nowMs: 10000, ttlMs: 30000, existsSyncImpl: mockExists });
+    assert.equal(n2, n1);
+    assert.equal(existsCalls, 1);
+    const n3 = findNodeDir({ platform: 'win32', env: {}, nowMs: 35000, ttlMs: 30000, existsSyncImpl: mockExists });
+    assert.equal(n3, n1);
+    assert.equal(existsCalls, 2);
+    const n4 = findNodeDir({ platform: 'win32', env: { DSH_NO_ENV_CACHE: '1' }, nowMs: 36000, ttlMs: 30000, existsSyncImpl: mockExists });
+    assert.equal(n4, n1);
+    assert.equal(existsCalls, 3);
+  } finally {
+    clearEnvProbeCache();
+  }
 });
