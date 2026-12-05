@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access } from 'node:fs/promises';
+import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS } from '../lib/store.js';
@@ -430,5 +431,53 @@ test('lead prompt recalled block, role duty dedup, and RUN_STATUS loop_broken', 
     const snap = await store.summary();
     assert.equal(snap.tasks.find((x) => x.id === t.id).status, 'blocked');
     assert.equal(snap.agents.find((x) => x.id === a.id).status, 'idle');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// MARK:agent-status-derived — agent.status 是派生值：派活不乐观置 running；陈旧 queued 不锁死 agent；
+// load 时自愈。这三条合起来才是完整修复，少一条都会留下死锁路径。
+test('agent.status is derived: dispatch does not pin running, stale queued does not deadlock, load heals', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-'));
+  try {
+    let store = createStore(dir);
+    const p = await store.upsertProject({ name: 'DerivedProj', path: join(dir, 'd'), description: 'x' });
+    const a = await store.upsertAgent({ name: 'Derived', role: 'builder', description: 'x', model: 'm', projectIds: [p.id] });
+    const t1 = await store.createTask({ projectId: p.id, title: 'D1' });
+    const d1 = await store.dispatchTask({ taskId: t1.id, agentId: a.id });
+
+    // 1) 派活本身不把 agent 钉成 running —— 只是排队，还没开跑
+    let snap = await store.summary();
+    assert.notEqual(snap.agents.find((x) => x.id === a.id).status, 'running',
+      'dispatch 不应把 agent 乐观置为 running');
+
+    // 2) 造一条陈旧 queued（40 分钟前），模拟"派了但一直没人执行"
+    const statePath = join(dir, 'state.json');
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const old = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+    for (const r of raw.runs) { r.createdAt = old; r.updatedAt = old; }
+    for (const ag of raw.agents) { if (ag.id === a.id) { ag.status = 'running'; ag.updatedAt = old; } }
+    fs.writeFileSync(statePath, JSON.stringify(raw, null, 2), 'utf8');
+
+    // 3) 重新 load：自愈应把"标着 running 但没有活跃 run"的 agent 改回 idle
+    store = createStore(dir);
+    snap = await store.summary();
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'idle',
+      '陈旧 queued 不应让 agent 永久停在 running，load 应自愈');
+
+    // 4) 陈旧 queued 不影响 finishRun：补收尾后仍是 idle（而不是被僵尸 queued 拖住）
+    await store.finishRun({ id: d1.run.id, status: 'done' });
+    snap = await store.summary();
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'idle',
+      'finishRun 后应回 idle，不应被陈旧 queued 判成"还有活跃 run"');
+
+    // 5) 新鲜 queued 仍然算活跃：多 run 排队的原语义不能被破坏
+    const t2 = await store.createTask({ projectId: p.id, title: 'D2' });
+    const t3 = await store.createTask({ projectId: p.id, title: 'D3' });
+    const d2 = await store.dispatchTask({ taskId: t2.id, agentId: a.id });
+    await store.dispatchTask({ taskId: t3.id, agentId: a.id });
+    await store.finishRun({ id: d2.run.id, status: 'done' });
+    snap = await store.summary();
+    assert.equal(snap.agents.find((x) => x.id === a.id).status, 'running',
+      '新排队的 run 仍算活跃，多 run 语义要保持');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
