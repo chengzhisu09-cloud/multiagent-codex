@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access, readdir, renam
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, RUN_STATUS, LATEST_SCHEMA_VERSION, PROJECT_CONTEXT_FILE, PROJECT_CONTEXT_MAX_BYTES, readProjectContext } from '../lib/store.js';
+import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, defaultCapabilitiesFor, RUN_STATUS, LATEST_SCHEMA_VERSION, PROJECT_CONTEXT_FILE, PROJECT_CONTEXT_MAX_BYTES, readProjectContext } from '../lib/store.js';
 import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
 import { createRoomLock, createTaskExecutor, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
@@ -1596,6 +1596,103 @@ test('project-context: buildRoomPrompt hints only fsRead members without injecti
     const pNoRead = buildRoomPrompt({ ...base, provider: { id: 'qwen', kind: 'api', capabilities: { fsRead: false, fsWrite: false } } });
     assert.ok(!pNoRead.includes(PROJECT_CONTEXT_FILE), 'fsRead=false 成员不应收到读文件提示');
     assert.ok(!pNoRead.includes(sentinel), 'fsRead=false 成员绝不可注入上下文正文');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// MARK:gemini-agent-tests — 验证 gemini_agent 只读权限、spawn/parse、跳过 projctx 提示与 toolCalls===0 真读审计。
+test('gemini_agent: read-only caps, spawn/parse, skip projctx hint, and zero-tool no_tool_claim_read audit', async () => {
+  // 1) defaultCapabilitiesFor 显式特判为只读（不落入 kind:'cli' 全权限）
+  assert.deepEqual(defaultCapabilitiesFor({ id: 'gemini_agent', kind: 'cli' }), { fsRead: true, fsWrite: false, shell: false });
+  assert.deepEqual(defaultCapabilitiesFor({ id: 'custom_ga', kind: 'cli', cliStyle: 'gemini-agent' }), { fsRead: true, fsWrite: false, shell: false });
+
+  // 2) ensureStructure 幂等注册 gemini_agent provider，workdir=D:\work-0、timeoutMs=180000、只读能力
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-ga-'));
+  try {
+    const store = createStore(dir);
+    const snap = await store.snapshot();
+    const gaProv = snap.providers.find((p) => p.id === 'gemini_agent');
+    assert.ok(gaProv, 'ensureStructure 应自动注册 gemini_agent provider');
+    assert.equal(gaProv.cliStyle, 'gemini-agent');
+    assert.equal(gaProv.workdir, 'D:\\work-0');
+    assert.equal(gaProv.timeoutMs, 180000);
+    assert.deepEqual(gaProv.capabilities, { fsRead: true, fsWrite: false, shell: false });
+
+    // 3) buildSpawnSpec: --timeout 封顶 180s、workdir 传 D:\work-0
+    const spec = buildSpawnSpec({
+      provider: { ...gaProv, timeoutMs: 600000 },
+      prompt: 'check code',
+      effectiveCwd: dir,
+      effectiveModel: 'gemini-agent',
+    });
+    assert.equal(spec.style, 'gemini-agent');
+    assert.equal(spec.spawnOpts.cwd, 'D:\\work-0');
+    assert.equal(spec.spawnOpts.shell, false);
+    assert.equal(spec.stdinText, 'check code');
+    const tmoIdx = spec.args.indexOf('--timeout');
+    assert.ok(tmoIdx >= 0 && spec.args[tmoIdx + 1] === '180', '--timeout 必须封顶 180s');
+    assert.ok(spec.args.includes('--port') && spec.args.includes('9333'));
+
+    // 4) parseCloseResult: 优先 parsed.answer，回退 parsed.text，并透传 turns 与 toolCalls
+    const parsedOk = parseCloseResult({
+      style: 'gemini-agent',
+      code: 0,
+      out: '{"ok":true,"answer":"已核实 line 1","turns":2,"toolCalls":[{"tool":"read_file","ok":true}]}',
+      model: 'gemini-agent',
+    });
+    assert.equal(parsedOk.ok, true);
+    assert.equal(parsedOk.text, '已核实 line 1');
+    assert.equal(parsedOk.turns, 2);
+    assert.equal(parsedOk.toolCalls.length, 1);
+
+    const parsedFallback = parseCloseResult({
+      style: 'gemini-agent',
+      code: 0,
+      out: '{"ok":true,"text":"fallback text","turns":1,"toolCalls":[]}',
+      model: 'gemini-agent',
+    });
+    assert.equal(parsedFallback.text, 'fallback text');
+    assert.deepEqual(parsedFallback.toolCalls, []);
+
+    // 5) buildRoomPrompt 跳过 projctx 提示
+    const gaPrompt = buildRoomPrompt({
+      agent: { id: 'agt_gemini_agent', name: 'Gemini Agent', role: 'reviewer' },
+      provider: gaProv,
+      project: { id: 'prj_x', name: 'X', path: dir },
+      room: { protocol: '规则' },
+      history: [],
+      userText: '审查代码',
+    });
+    assert.ok(!gaPrompt.includes('projctx'), 'gemini-agent 不应收到 projctx 提示');
+    assert.ok(!gaPrompt.includes('开工自查'), 'fsWrite=false 不应收到 riskPreamble');
+
+    // 6) 真读审计：toolCalls.length === 0 且正文声称已读 → 必须触发 no_tool_claim_read
+    const fakeReadAudit = auditAgentReply({
+      text: '我已经读取了 lib/store.js，确认一切正常。',
+      provider: gaProv,
+      projectPath: dir,
+      toolCalls: [],
+    });
+    assert.ok(fakeReadAudit.flags.includes('no_tool_claim_read'), '0 次调工具却声称已读必须触发 no_tool_claim_read');
+
+    // 真实调用过工具（toolCalls.length > 0）→ 不误报 no_tool_claim_read
+    const realReadAudit = auditAgentReply({
+      text: '我已经读取了该文件，确认一切正常。',
+      provider: gaProv,
+      projectPath: dir,
+      toolCalls: [{ tool: 'read_file', args: { path: 'D:/work-0/wrench/gemini-web.mjs' }, ok: true, ms: 3 }],
+    });
+    assert.equal(realReadAudit.flags.includes('no_tool_claim_read'), false);
+
+    // 声称修改文件但 fsWrite=false → 触发 claim_without_diff
+    const fakeWriteAudit = auditAgentReply({
+      text: '已修改 lib/store.js 并完成落地。',
+      provider: gaProv,
+      projectPath: dir,
+      toolCalls: [{ tool: 'read_file', ok: true }],
+    });
+    assert.ok(fakeWriteAudit.flags.includes('claim_without_diff'));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
