@@ -4,8 +4,8 @@ import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access, readdir, renam
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, defaultCapabilitiesFor, RUN_STATUS, LATEST_SCHEMA_VERSION, PROJECT_CONTEXT_FILE, PROJECT_CONTEXT_MAX_BYTES, readProjectContext } from '../lib/store.js';
-import { buildRoomPrompt, buildLeadPrompt, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
+import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, defaultCapabilitiesFor, RUN_STATUS, LATEST_SCHEMA_VERSION, PROJECT_CONTEXT_FILE, PROJECT_CONTEXT_MAX_BYTES, readProjectContext, recallTerms, rankRecall } from '../lib/store.js';
+import { buildRoomPrompt, buildLeadPrompt, truncateHeadTail, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
 import { createRoomLock, createTaskExecutor, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
@@ -1693,6 +1693,149 @@ test('gemini_agent: read-only caps, spawn/parse, skip projctx hint, and zero-too
       toolCalls: [{ tool: 'read_file', ok: true }],
     });
     assert.ok(fakeWriteAudit.flags.includes('claim_without_diff'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// MARK:ctx-decouple-tests — 验证整行头尾截断、recall 600 解耦、lead 解除 2000 锁、mentions 4000 加权、v9 迁移与头尾半数索引。
+test('context decouple: line-boundary head/tail truncate, recall 600, lead unlock, mentions 4000, and length guard', () => {
+  // 1) 短文原样返回；CRLF 超长仅因 \r 时不产生伪省略
+  assert.equal(truncateHeadTail('短文本', 100), '短文本');
+  const crlfEdge = ('a'.repeat(49) + '\r\n').repeat(3); // length 153, LF length 150
+  assert.equal(truncateHeadTail(crlfEdge, 150).includes('省略'), false);
+
+  // 2) 多行长文按整行边界截断（不劈断路径与结尾 @点名），且不超过上限
+  const bodyLines = ['HEAD_LINE_1', 'HEAD_LINE_2 [link](file:///D:/work-0/dsh-multiagent/lib/providers.js)'];
+  for (let i = 0; i < 60; i++) bodyLines.push(`MIDDLE_ROW_${i}_` + 'x'.repeat(80));
+  bodyLines.push('TAIL_CONCLUSION: 保留关键风险与提案 [[PROPOSAL]]{}[[/PROPOSAL]]');
+  bodyLines.push('@agt_lead @agt_codex');
+  const multi = bodyLines.join('\n');
+  const cut = truncateHeadTail(multi, 3000);
+  assert.ok(cut.length <= 3000, '截断结果不得超过 maxChars');
+  assert.match(cut, /HEAD_LINE_1/);
+  assert.match(cut, /\[link\]\(file:\/\/\/D:\/work-0\/dsh-multiagent\/lib\/providers\.js\)/);
+  assert.match(cut, /\[\.\.\.省略 \d+ 字符\]/);
+  assert.match(cut, /TAIL_CONCLUSION/);
+  assert.match(cut, /@agt_lead @agt_codex$/);
+  // 验证保留下来的每一行都是原整行（除了省略标记行）
+  const origSet = new Set(bodyLines);
+  for (const ln of cut.split('\n')) {
+    assert.ok(/^\[\.\.\.省略 \d+ 字符\]$/.test(ln) || origSet.has(ln), '不应在行中劈断: ' + ln);
+  }
+
+  // 3) 单行无换行超长文本：保尾 @agt_lead
+  const single = 'START_' + 'z'.repeat(2000) + '_END_@agt_lead';
+  const cutSingle = truncateHeadTail(single, 600);
+  assert.ok(cutSingle.length <= 600);
+  assert.ok(cutSingle.endsWith('_END_@agt_lead'));
+  assert.ok(cutSingle.startsWith('START_'));
+
+  // 4) buildRoomPrompt: recent 3000 + mentions 4000 + recall 600 解耦 + 篇幅约束
+  const mkDoc = (tag, len) => `${tag}_START\n` + Array.from({ length: 40 }, (_, i) => `${tag}_L${i}_` + 'm'.repeat(120)).join('\n') + `\n${tag}_END`;
+  const mNormal = { id: 'm_norm', kind: 'agent', agentId: 'agt_gemini', mentions: [], text: mkDoc('NORM', 5000) };
+  const mMent = { id: 'm_ment', kind: 'agent', agentId: 'agt_antigravity', mentions: ['agt_codex'], text: mkDoc('MENT', 5000) };
+  const mRec = { id: 'm_rec', kind: 'agent', agentId: 'agt_qwen', mentions: ['agt_codex'], text: mkDoc('REC', 5000), score: 0.55 };
+
+  const rp = buildRoomPrompt({
+    agent: { id: 'agt_codex', name: 'Codex', role: 'builder' },
+    provider: { id: 'codex', kind: 'cli', capabilities: { fsRead: true, fsWrite: true, shell: true } },
+    project: { id: 'p1', name: 'P', path: 'D:/work-0' },
+    room: { protocol: '规则' }, // 未显式传 contextMsgChars 时默认 3000 / recallMsgChars 600 / mentionMsgChars 4000
+    history: [mNormal, mMent],
+    userText: '检查结论',
+    recalled: [mRec],
+  });
+  const recPart = rp.match(/相关历史[^\n]*\n([\s\S]*?)\n最近讨论：/)?.[1] || '';
+  const recentPart = rp.match(/最近讨论：\n([\s\S]*?)\n用户刚刚说：/)?.[1] || '';
+  const normBlock = recentPart.split('\nagt_antigravity：')[0];
+  const mentBlock = recentPart.split('\nagt_antigravity：')[1] || '';
+  assert.ok(recPart.length <= 640 && recPart.includes('REC_END'), 'recall 应独立限 600 并保尾');
+  assert.ok(normBlock.length > 2000 && normBlock.length <= 3030, 'recent 普通消息默认放宽到 3000，实测 ' + normBlock.length);
+  assert.ok(mentBlock.length > 3200 && mentBlock.length <= 4030, '命中 mentions 单条应给到 4000，实测 ' + mentBlock.length);
+  assert.match(rp, /默认控制在 15 行/);
+
+  // 5) buildLeadPrompt: 解除 2000 锁（contextMsgChars=3200 生效），且 recall 仍单独限 600，mentions 给到 4000
+  const lp = buildLeadPrompt({
+    project: { id: 'p1', name: 'P', path: 'D:/work-0' },
+    room: { protocol: '规则', hostAgentId: 'agt_lead', contextMsgChars: 3200 },
+    history: [
+      { id: 'ml1', kind: 'agent', agentId: 'agt_gemini', agentName: 'Gemini', mentions: [], text: mkDoc('LEADNORM', 5000) },
+      { id: 'ml2', kind: 'agent', agentId: 'agt_antigravity', agentName: 'Antigravity', mentions: ['agt_lead'], text: mkDoc('LEADMENT', 5000) },
+    ],
+    userText: '收口',
+    recalled: [mRec],
+  });
+  const lRec = lp.match(/相关历史[^\n]*\n([\s\S]*?)\n最近发言：/)?.[1] || '';
+  const lRecent = lp.match(/最近发言：\n([\s\S]*?)\n用户刚刚说：/)?.[1] || '';
+  const lNorm = lRecent.split('\nAntigravity：')[0];
+  const lMent = lRecent.split('\nAntigravity：')[1] || '';
+  assert.ok(lRec.length <= 640, 'lead 召回段同样应独立限 600');
+  assert.ok(lNorm.length > 2200 && lNorm.length <= 3230, 'leadMsgChars 应解除 2000 锁并按 3200 截断，实测 ' + lNorm.length);
+  assert.ok(lMent.length > 3300 && lMent.length <= 4030, 'lead 命中 mentions 应给到 4000，实测 ' + lMent.length);
+});
+
+test('context decouple store: v9 idempotent migration, custom value preservation, half-head-tail recall index, and updateRoomSettings', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-v9-'));
+  try {
+    // 1) 老盘 schemaVersion=8 固化 contextMsgChars=600, recallTopK=8 → 迁为 3000 / 600 / 5，且严格幂等
+    const legacyPath = join(dir, 'legacy');
+    await mkdir(legacyPath, { recursive: true });
+    await writeFile(join(legacyPath, 'state.json'), JSON.stringify({
+      version: 1,
+      schemaVersion: 8,
+      projects: [],
+      agents: [],
+      providers: [],
+      tasks: [],
+      runs: [],
+      rooms: [{ id: 'room_main', name: 'old', contextLimit: 4, contextMsgChars: 600, recallTopK: 8, messages: [] }],
+    }, null, 2), 'utf8');
+    const st1 = createStore(legacyPath);
+    const snap1 = await st1.roomSnapshot();
+    assert.equal(snap1.room.contextMsgChars, 3000);
+    assert.equal(snap1.room.recallMsgChars, 600);
+    assert.equal(snap1.room.recallTopK, 5);
+    assert.equal((await st1.snapshot()).schemaVersion, LATEST_SCHEMA_VERSION);
+    const disk1 = await readFile(join(legacyPath, 'state.json'), 'utf8');
+    const snap1b = await createStore(legacyPath).roomSnapshot();
+    assert.equal(snap1b.room.contextMsgChars, 3000);
+    assert.equal(await readFile(join(legacyPath, 'state.json'), 'utf8'), disk1);
+
+    // 迁移后用户经 API 手改回 600 / 700 / 4，重载不再被覆盖
+    await st1.updateRoomSettings({ contextMsgChars: 600, recallMsgChars: 450, recallTopK: 4, leadContextMsgChars: 2500 });
+    const snapEdited = await createStore(legacyPath).roomSnapshot();
+    assert.equal(snapEdited.room.contextMsgChars, 600);
+    assert.equal(snapEdited.room.recallMsgChars, 450);
+    assert.equal(snapEdited.room.recallTopK, 4);
+    assert.equal(snapEdited.room.leadContextMsgChars, 2500);
+
+    // 2) 用户之前手动设过非 600/8 的值（例如 1500 / 3），v9 不得覆盖
+    const customPath = join(dir, 'custom');
+    await mkdir(customPath, { recursive: true });
+    await writeFile(join(customPath, 'state.json'), JSON.stringify({
+      version: 1,
+      schemaVersion: 8,
+      projects: [],
+      agents: [],
+      providers: [],
+      tasks: [],
+      runs: [],
+      rooms: [{ id: 'room_main', name: 'custom', contextLimit: 4, contextMsgChars: 1500, recallTopK: 3, messages: [] }],
+    }, null, 2), 'utf8');
+    const customSnap = await createStore(customPath).roomSnapshot();
+    assert.equal(customSnap.room.contextMsgChars, 1500);
+    assert.equal(customSnap.room.recallMsgChars, 600);
+    assert.equal(customSnap.room.recallTopK, 3);
+
+    // 3) RECALL_INDEX_CHARS=4000 头尾各半索引：位于 >4500 字符的尾部关键词必须能被召回，中部 2000~4000 不污染
+    const longMsg = 'HEAD_ALPHA ' + 'padding_word '.repeat(350) + ' TAIL_ZETA_UNIQTOKEN';
+    assert.ok(longMsg.length > 4500);
+    const terms = recallTerms(longMsg);
+    assert.ok(terms.has('head_alpha'));
+    assert.ok(terms.has('tail_zeta_uniqtoken'), '超 4000 字长消息尾部 2000 字内的词应进入索引');
+    const ranked = rankRecall([{ id: 'long1', text: longMsg }], 'tail_zeta_uniqtoken');
+    assert.equal(ranked.length, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
