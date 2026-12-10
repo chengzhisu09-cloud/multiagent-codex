@@ -23,7 +23,7 @@
   },
   "scripts": {
     "check": "node --check lib/index.js && node --check lib/store.js && node --check lib/ui-client.js",
-    "test": "node --test test/store.test.mjs"
+    "test": "node --import ./test/_log-isolation.mjs --test test/store.test.mjs"
   },
   "license": "MIT"
 }
