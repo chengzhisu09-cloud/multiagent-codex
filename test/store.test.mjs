@@ -10,6 +10,35 @@ import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, defa
 import { buildRoomPrompt, buildLeadPrompt, prepareSharedRoomBase, appendToSharedRoomBase, truncateHeadTail, getTruncateCallCount, resetTruncateCallCount, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
 import { createRoomLock, createTaskExecutor, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
+// MARK:redline — 只在临时目录模拟等长改写，确保摘要能独立检出变化。
+import { readRedlineBaseline } from '../lib/store.js';
+
+test('redline baseline detects same-size changes and tolerates missing files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-redline-'));
+  const previous = process.env.QQ_BRIDGE_ROOT;
+  try {
+    process.env.QQ_BRIDGE_ROOT = root;
+    await mkdir(join(root, 'data/self'), { recursive: true });
+    await mkdir(join(root, 'state'));
+    await writeFile(join(root, 'data/self/views.json'), '{}');
+    const db = join(root, 'state/memory.db');
+    await writeFile(db, 'abc');
+    const before = readRedlineBaseline();
+    assert.deepEqual(before.map(f => f.exists), [false, true, true]);
+    assert.equal(before[0].rel, 'dsh/agent-presets/qq-chat-v2/agent.cordis.yml');
+    assert.equal(before[2].sha256, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    await writeFile(db, 'xyz');
+    const after = readRedlineBaseline();
+    assert.equal(after[2].size, before[2].size);
+    assert.deepEqual(after.filter((f, i) => f.sha256 !== before[i].sha256 || f.size !== before[i].size)
+      .map(f => f.rel), ['state/memory.db']);
+  } finally {
+    if (previous === undefined) delete process.env.QQ_BRIDGE_ROOT;
+    else process.env.QQ_BRIDGE_ROOT = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('project/agent/task/dispatch lifecycle', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-multiagent-'));
   try {
