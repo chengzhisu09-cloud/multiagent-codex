@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access, readdir, rename } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, mkdir, utimes, access, readdir, rename, stat } from 'node:fs/promises';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, defaultCapabilitiesFor, RUN_STATUS, LATEST_SCHEMA_VERSION, PROJECT_CONTEXT_FILE, PROJECT_CONTEXT_MAX_BYTES, readProjectContext, recallTerms, rankRecall } from '../lib/store.js';
-import { buildRoomPrompt, buildLeadPrompt, truncateHeadTail, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { createStore, buildPrompt, riskPreamble, isRoomHost, getRoomHostId, defaultCapabilitiesFor, RUN_STATUS, LATEST_SCHEMA_VERSION, PROJECT_CONTEXT_FILE, PROJECT_CONTEXT_MAX_BYTES, readProjectContext, readPinnedContext, extractKbDirectoryCard, KB_CARD_MAX_BYTES, PINNED_CARD_MAX_BYTES, consumeVerifiedBlockSync, verifyAndRefreshBlock, recallTerms, rankRecall } from '../lib/store.js';
+import { buildRoomPrompt, buildLeadPrompt, prepareSharedRoomBase, appendToSharedRoomBase, truncateHeadTail, getTruncateCallCount, resetTruncateCallCount, extractMentions, ROLE_DUTY, auditAgentReply, providerHasCap, resolveProviderRunability, resolveTimeoutMs, buildSpawnSpec, parseCloseResult, runApiProvider, killAllActive, workspaceFingerprintMulti, workspaceFingerprintMultiDetailed, readWindowsEnvKeys, findNodeDir, clearEnvProbeCache } from '../lib/providers.js';
 import { createRoomLock, createTaskExecutor, handleRoomReply, stopRoomRun } from '../lib/room-ops.js';
 
 test('project/agent/task/dispatch lifecycle', async () => {
@@ -375,7 +377,7 @@ test('lead prompt recalled block, role duty dedup, and RUN_STATUS loop_broken', 
     project: { id: 'prj_1', name: 'P', path: 'D:/p', logPath: 'D:/logs/p.jsonl' },
     phase: { name: 'P1', goal: 'G1' },
     room: { protocol: '规则' },
-    history: [{ id: 'm1', kind: 'user', text: '旧问题' }, { id: 'm2', kind: 'agent', agentId: 'agt_codex', agentName: 'Codex', text: '旧回答' }],
+    history: [{ id: 'm1', kind: 'user', projectId: 'prj_1', text: '旧问题' }, { id: 'm2', kind: 'agent', projectId: 'prj_1', agentId: 'agt_codex', agentName: 'Codex', text: '旧回答' }],
     userText: '现在怎么收口',
     currentUserMsgId: 'm3',
     round: 1,
@@ -386,9 +388,9 @@ test('lead prompt recalled block, role duty dedup, and RUN_STATUS loop_broken', 
   const leadOn = buildLeadPrompt({
     ...leadBaseArgs,
     recalled: [
-      { id: 'm0', kind: 'agent', agentId: 'agt_antigravity', text: '更早的架构结论', score: 0.42 },
-      { id: 'm1', kind: 'user', text: '旧问题', score: 0.9 }, // duplicate of recent -> deduped
-      { id: 'm3', kind: 'user', text: '现在怎么收口', score: 1.0 }, // currentUserMsgId -> filtered
+      { id: 'm0', kind: 'agent', projectId: 'prj_1', agentId: 'agt_antigravity', text: '更早的架构结论', score: 0.42 },
+      { id: 'm1', kind: 'user', projectId: 'prj_1', text: '旧问题', score: 0.9 }, // duplicate of recent -> deduped
+      { id: 'm3', kind: 'user', projectId: 'prj_1', text: '现在怎么收口', score: 1.0 }, // currentUserMsgId -> filtered
     ],
   });
   assert.match(leadOn, /相关历史（按相关度，可能早于最近讨论）：/);
@@ -1733,9 +1735,9 @@ test('context decouple: line-boundary head/tail truncate, recall 600, lead unloc
 
   // 4) buildRoomPrompt: recent 3000 + mentions 4000 + recall 600 解耦 + 篇幅约束
   const mkDoc = (tag, len) => `${tag}_START\n` + Array.from({ length: 40 }, (_, i) => `${tag}_L${i}_` + 'm'.repeat(120)).join('\n') + `\n${tag}_END`;
-  const mNormal = { id: 'm_norm', kind: 'agent', agentId: 'agt_gemini', mentions: [], text: mkDoc('NORM', 5000) };
-  const mMent = { id: 'm_ment', kind: 'agent', agentId: 'agt_antigravity', mentions: ['agt_codex'], text: mkDoc('MENT', 5000) };
-  const mRec = { id: 'm_rec', kind: 'agent', agentId: 'agt_qwen', mentions: ['agt_codex'], text: mkDoc('REC', 5000), score: 0.55 };
+  const mNormal = { id: 'm_norm', kind: 'agent', projectId: 'p1', agentId: 'agt_gemini', mentions: [], text: mkDoc('NORM', 5000) };
+  const mMent = { id: 'm_ment', kind: 'agent', projectId: 'p1', agentId: 'agt_antigravity', mentions: ['agt_codex'], text: mkDoc('MENT', 5000) };
+  const mRec = { id: 'm_rec', kind: 'agent', projectId: 'p1', agentId: 'agt_qwen', mentions: ['agt_codex'], text: mkDoc('REC', 5000), score: 0.55 };
 
   const rp = buildRoomPrompt({
     agent: { id: 'agt_codex', name: 'Codex', role: 'builder' },
@@ -1760,8 +1762,8 @@ test('context decouple: line-boundary head/tail truncate, recall 600, lead unloc
     project: { id: 'p1', name: 'P', path: 'D:/work-0' },
     room: { protocol: '规则', hostAgentId: 'agt_lead', contextMsgChars: 3200 },
     history: [
-      { id: 'ml1', kind: 'agent', agentId: 'agt_gemini', agentName: 'Gemini', mentions: [], text: mkDoc('LEADNORM', 5000) },
-      { id: 'ml2', kind: 'agent', agentId: 'agt_antigravity', agentName: 'Antigravity', mentions: ['agt_lead'], text: mkDoc('LEADMENT', 5000) },
+      { id: 'ml1', kind: 'agent', projectId: 'p1', agentId: 'agt_gemini', agentName: 'Gemini', mentions: [], text: mkDoc('LEADNORM', 5000) },
+      { id: 'ml2', kind: 'agent', projectId: 'p1', agentId: 'agt_antigravity', agentName: 'Antigravity', mentions: ['agt_lead'], text: mkDoc('LEADMENT', 5000) },
     ],
     userText: '收口',
     recalled: [mRec],
@@ -1838,5 +1840,291 @@ test('context decouple store: v9 idempotent migration, custom value preservation
     assert.equal(ranked.length, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// MARK:phase1-tests — L1 NFKC/同义词/路径优先 + recallMessages/prompt 按 projectId 严格隔离与 includeGlobal 逃生门。
+test('phase1: L1 normalization (NFKC, synonyms, exact path boost) and strict projectId isolation', async () => {
+  // 1) NFKC 全半角统一 + 工程同义词（单测 <-> test，桥接 <-> bridge）
+  const fullwidthTerms = recallTerms('ｌｉｂ／ｓｔｏｒｅ．ｊｓ　单测');
+  assert.ok(fullwidthTerms.has('__path:lib/store.js'), '全角路径经 NFKC 应命中规范路径桶');
+  assert.ok(fullwidthTerms.has('__syn:test'), '同义词「单测」应映射至 __syn:test');
+
+  const synHits = rankRecall(
+    [
+      { id: 'm_syn', text: '昨天已经补了 test 用例覆盖并发场景' },
+      { id: 'm_noise', text: '今天天气不错准备重构界面' },
+    ],
+    '补写单测'
+  );
+  assert.equal(synHits.length, 1);
+  assert.equal(synHits[0].msg.id, 'm_syn');
+
+  // 新桥不能误触发 bridge 同义词，编辑器桥/bridge 才触发
+  assert.equal(recallTerms('新桥主体骨架').has('__syn:bridge'), false);
+  assert.equal(recallTerms('编辑器桥权限校验').has('__syn:bridge'), true);
+
+  // 2) 精确路径权重优先于泛词命中
+  const pathRanked = rankRecall(
+    [
+      { id: 'm_word', text: 'store 模块测试准备好了，其他模块测试也好了' },
+      { id: 'm_path', text: '请重点检查 lib/store.js 的边界条件' },
+    ],
+    'lib/store.js 测试'
+  );
+  assert.equal(pathRanked[0].msg.id, 'm_path', '精确路径命中应排在泛词命中之前');
+
+  // 3) recallMessages 与 buildRoomPrompt/buildLeadPrompt 严格按 projectId 隔离
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-phase1-iso-'));
+  try {
+    const store = createStore(dir);
+    const pA = await store.upsertProject({ name: 'ProjA', path: join(dir, 'a') });
+    const pB = await store.upsertProject({ name: 'ProjB', path: join(dir, 'b') });
+    for (let i = 1; i <= 3; i++) {
+      await store.appendRoomMessage({ kind: 'agent', agentId: 'agt_codex', projectId: pA.id, text: `PRJA_MSG_${i} SHARED_ISO_TOKEN lib/store.js` });
+      await store.appendRoomMessage({ kind: 'agent', agentId: 'agt_codex', projectId: pB.id, text: `PRJB_MSG_${i} SHARED_ISO_TOKEN lib/store.js` });
+    }
+    await store.appendRoomMessage({ kind: 'user', projectId: '', text: 'LEGACY_NO_PROJECT SHARED_ISO_TOKEN' });
+
+    const recA = await store.recallMessages({ query: 'SHARED_ISO_TOKEN', projectId: pA.id, limit: 10 });
+    assert.equal(recA.length, 3);
+    assert.ok(recA.every((m) => m.projectId === pA.id), 'prj_A 召回池不得混入 prj_B 或无归属消息');
+
+    const recAWithGlobal = await store.recallMessages({ query: 'SHARED_ISO_TOKEN', projectId: pA.id, includeGlobal: true, limit: 10 });
+    assert.equal(recAWithGlobal.length, 4);
+    assert.ok(recAWithGlobal.some((m) => m.text.includes('LEGACY_NO_PROJECT')));
+    assert.equal(recAWithGlobal.some((m) => m.projectId === pB.id), false);
+
+    // buildRoomPrompt / buildLeadPrompt 历史窗同样隔离 prj_B 与默认排除无 projectId
+    const snap = await store.roomSnapshot();
+    const roomPromptA = buildRoomPrompt({
+      agent: { id: 'agt_codex', name: 'Codex', role: 'builder' },
+      provider: { id: 'codex', kind: 'cli', capabilities: { fsRead: true, fsWrite: true } },
+      project: pA,
+      room: { ...snap.room, contextLimit: 10 },
+      history: snap.room.messages,
+      userText: '检查进度',
+    });
+    assert.match(roomPromptA, /PRJA_MSG_3/);
+    assert.doesNotMatch(roomPromptA, /PRJB_MSG_/);
+    assert.doesNotMatch(roomPromptA, /LEGACY_NO_PROJECT/);
+
+    const leadPromptA = buildLeadPrompt({
+      project: pA,
+      room: { ...snap.room, leadContextLimit: 10 },
+      history: snap.room.messages,
+      userText: '收口',
+    });
+    assert.match(leadPromptA, /PRJA_MSG_1/);
+    assert.doesNotMatch(leadPromptA, /PRJB_MSG_/);
+    assert.doesNotMatch(leadPromptA, /LEGACY_NO_PROJECT/);
+
+    // 开关 l1NormalizeEnabled / projectScopedRecall 可回退
+    await store.updateRoomSettings({ projectScopedRecall: false, l1NormalizeEnabled: false });
+    const recFallback = await store.recallMessages({ query: 'SHARED_ISO_TOKEN', projectId: pA.id, limit: 10 });
+    assert.ok(recFallback.some((m) => m.projectId === pB.id), '关闭 projectScopedRecall 应退回全池混查');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// MARK:phase2-tests — L3 共享底座（语义一致 + 4成员并行 16→4）+ 串行增量 1 条 + Pinned 索引卡 + 通道 A/B 消费前 mtimeMs:size 校验。
+test('phase2: L3 sharedContextBase parity, 3-member parallel 12->4 truncate reduction, serial delta, pinned card, and Channel A/B freshness', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-phase2-l3-'));
+  try {
+    // 1) sharedContextBaseEnabled: true vs false 语义与逐字符完全一致（含 canWrite 边界、self-history-skip、recalled）
+    const project = { id: 'prj_l3', name: 'L3Proj', path: dir, logPath: join(dir, 'l3.jsonl') };
+    const phase = { name: 'P2', goal: '共享底座' };
+    const roomCfg = { protocol: '圆桌规则', hostAgentId: 'agt_lead', contextLimit: 4, contextMsgChars: 3000, recallMsgChars: 600, mentionMsgChars: 4000, semanticRecall: false };
+    const mkHist = (i) => ({ id: `mh_${i}`, kind: i === 1 ? 'user' : 'agent', agentId: i === 1 ? null : (i === 2 ? 'agt_codex' : 'agt_qwen'), projectId: 'prj_l3', mentions: i === 3 ? ['agt_codex'] : [], text: `MSG_${i} ` + 'x'.repeat(3200) });
+    const history = [mkHist(1), mkHist(2), mkHist(3), mkHist(4)];
+    const recalled = [{ id: 'mr_old', kind: 'agent', agentId: 'agt_glm', projectId: 'prj_l3', text: 'EARLIER_FACT ' + 'y'.repeat(900), score: 0.72 }];
+    const sharedBase = prepareSharedRoomBase({ project, phase, room: roomCfg, history, userText: '验证一致性', currentUserMsgId: 'cur_u', round: 1, totalRounds: 2 });
+
+    const members = [
+      { isHost: true, agent: { id: 'agt_lead', name: 'Lead', role: 'lead' }, provider: { id: 'dsh', kind: 'dsh', capabilities: { fsRead: true, fsWrite: true, shell: true } } },
+      { isHost: false, agent: { id: 'agt_codex', name: 'Codex', role: 'builder' }, provider: { id: 'codex', kind: 'cli', capabilities: { fsRead: true, fsWrite: true, shell: true } } },
+      { isHost: false, agent: { id: 'agt_gemini_agent', name: 'GA', role: 'reviewer' }, provider: { id: 'gemini_agent', kind: 'cli', cliStyle: 'gemini-agent', capabilities: { fsRead: true, fsWrite: false, shell: false } } },
+      { isHost: false, agent: { id: 'agt_qwen', name: 'Qwen', role: 'researcher' }, provider: { id: 'qwen', kind: 'api', model: 'qwen-flash', capabilities: { fsRead: false, fsWrite: false, shell: false } } },
+    ];
+    for (const m of members) {
+      const legacy = m.isHost
+        ? buildLeadPrompt({ project, phase, room: roomCfg, history, userText: '验证一致性', currentUserMsgId: 'cur_u', round: 1, totalRounds: 2, recalled })
+        : buildRoomPrompt({ agent: m.agent, provider: m.provider, project, phase, room: roomCfg, history, userText: '验证一致性', currentUserMsgId: 'cur_u', round: 1, totalRounds: 2, recalled });
+      const shared = m.isHost
+        ? buildLeadPrompt({ project, phase, room: roomCfg, history: null, userText: '验证一致性', currentUserMsgId: 'cur_u', round: 1, totalRounds: 2, recalled, sharedBase })
+        : buildRoomPrompt({ agent: m.agent, provider: m.provider, project, phase, room: roomCfg, history: null, userText: '验证一致性', currentUserMsgId: 'cur_u', round: 1, totalRounds: 2, recalled, sharedBase });
+      assert.equal(shared, legacy, `${m.agent.id} sharedBase 输出必须与旧路径逐字符一致`);
+      if (!m.isHost) {
+        const canWrite = providerHasCap(m.provider, 'fsWrite');
+        assert.equal(shared.includes('【开工自查'), canWrite, `${m.agent.id} canWrite 边界不得串线`);
+      }
+    }
+
+    // 2) 串行增量 1 条：roomMessagesDelta + appendToSharedRoomBase 只追加 1 条，不重剪前序消息
+    const storeDir = join(dir, 'store');
+    const store = createStore(storeDir);
+    const snapInit = await store.roomSnapshot();
+    assert.equal(snapInit.room.sharedContextBaseEnabled, false, 'sharedContextBaseEnabled 必须默认 false');
+    assert.equal(snapInit.room.pinnedKbCardEnabled, false, 'pinnedKbCardEnabled 必须默认 false');
+
+    const pS = await store.upsertProject({ name: 'SerialProj', path: dir });
+    const um1 = await store.appendRoomMessage({ kind: 'user', projectId: pS.id, text: 'S1 ' + 'a'.repeat(3200) });
+    const am1 = await store.appendRoomMessage({ kind: 'agent', agentId: 'agt_qwen', projectId: pS.id, text: 'A1 ' + 'b'.repeat(3200) });
+    const fullTail = await store.roomMessagesTail();
+    const sBase = prepareSharedRoomBase({ project: pS, room: snapInit.room, history: fullTail, userText: 'next', currentUserMsgId: '' });
+    resetTruncateCallCount();
+    buildRoomPrompt({ agent: { id: 'agt_glm', name: 'GLM', role: 'architect' }, provider: { id: 'glm', kind: 'api', capabilities: { fsRead: false, fsWrite: false } }, project: pS, room: snapInit.room, history: null, userText: 'next', sharedBase: sBase });
+    assert.equal(getTruncateCallCount(), 2);
+
+    const am2 = await store.appendRoomMessage({ kind: 'agent', agentId: 'agt_glm', projectId: pS.id, text: 'A2 ' + 'c'.repeat(3200) });
+    const delta = await store.roomMessagesDelta({ sinceId: am1.id });
+    assert.equal(delta.mode, 'delta');
+    assert.equal(delta.messages.length, 1);
+    assert.equal(delta.messages[0].id, am2.id);
+    appendToSharedRoomBase(sBase, delta.messages);
+    resetTruncateCallCount();
+    const pAfterDelta = buildRoomPrompt({ agent: { id: 'agt_kimi', name: 'Kimi', role: 'researcher' }, provider: { id: 'kimi', kind: 'api', capabilities: { fsRead: false, fsWrite: false } }, project: pS, room: snapInit.room, history: null, userText: 'next', sharedBase: sBase });
+    assert.equal(getTruncateCallCount(), 1, '串行增量 1 条后仅裁剪新增的 1 条');
+    assert.match(pAfterDelta, /A2 /);
+
+    // 3) 真实 4 成员并行（/api/room/send serial:false）实测 truncateHeadTail 从 16 降到 4
+    const parallelDir = join(dir, 'parallel-probe');
+    await mkdir(parallelDir, { recursive: true });
+    const indexUrl = new URL('../lib/index.js', import.meta.url).href;
+    const provUrl = new URL('../lib/providers.js', import.meta.url).href;
+    const probeScript = [
+      "import { Readable } from 'node:stream';",
+      'import { apply } from ' + JSON.stringify(indexUrl) + ';',
+      'import { getTruncateCallCount, resetTruncateCallCount } from ' + JSON.stringify(provUrl) + ';',
+      "const routes = [];",
+      "const ctx = { logger: { info() {}, warn() {}, error() {} }, on() {}, inject(_d, fn) { fn({ webServer: { register(r) { routes.push(r); return () => {}; } }, effect(fn2) { fn2(); } }); }, tools: { register() {} } };",
+      "apply(ctx);",
+      "const handler = routes[0].handler;",
+      "async function post(path, body) {",
+      "  const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')]);",
+      "  req.method = 'POST'; req.url = '/dsh-multiagent' + path;",
+      "  let status = 0; let payload = '';",
+      "  const res = { writableEnded: false, writeHead(c) { status = c; }, end(ch) { payload = String(ch || ''); this.writableEnded = true; } };",
+      "  await handler(req, res);",
+      "  return { status, json: JSON.parse(payload) };",
+      "}",
+      "const proj = (await post('/api/project', { name: 'Par4', path: process.env.DSH_MULTIAGENT_HOME })).json.project;",
+      "// 设 4 个无本地运行阻塞的成员（主机 + 3 成员），先发 4 条历史消息",
+      "await post('/api/room/members', { agentIds: ['agt_qwen', 'agt_glm', 'agt_kimi'] });",
+      "await post('/api/room/host', { agentId: 'agt_qwen' });",
+      "for (const id of ['agt_qwen', 'agt_glm', 'agt_kimi']) { await post('/api/agent', { id, projectIds: [proj.id], adminStatus: 'active' }); }",
+      "await post('/api/room', { semanticRecall: false, sharedContextBaseEnabled: false });",
+      "for (let i = 1; i <= 4; i++) {",
+      "  await post('/api/room/reply', { agentId: 'agt_codex', projectId: proj.id, text: 'HIST_' + i + ' ' + 'h'.repeat(120) });",
+      "}",
+      "resetTruncateCallCount();",
+      "const resOff = await post('/api/room/send', { text: '四成员并行基线', projectId: proj.id, agentIds: ['agt_qwen', 'agt_glm', 'agt_kimi'], serial: false, bridgeEnabled: true });",
+      "const offCalls = getTruncateCallCount();",
+      "await post('/api/room', { sharedContextBaseEnabled: true });",
+      "// 恢复恰好 4 条历史消息（上一轮写入了 userMessage，但被 currentUserMsgId 过滤不计入；replies 为 pending 也排除在 next? 注意 pending 会被 histArr 过滤? 不, status=pending 仍在 history 里, 为严格保证 4 条历史我们发新查询前只计有效历史或清掉 pending）",
+      "// 更准确：发 4 条来自非这4成员的消息后重置房间或新建干净消息池；这里先用 updateRoomSettings 再测同 4 条消息：注意上一轮 4 条 pending 消息 text 是等待文本，会把 recent 挤掉；所以另用第2个子工程 prj2 放恰好 4 条消息！",
+      "const proj2 = (await post('/api/project', { name: 'Par4B', path: process.env.DSH_MULTIAGENT_HOME })).json.project;",
+      "for (const id of ['agt_qwen', 'agt_glm', 'agt_kimi']) { await post('/api/agent', { id, projectIds: [proj.id, proj2.id], adminStatus: 'active' }); }",
+      "for (let i = 1; i <= 4; i++) {",
+      "  await post('/api/room/reply', { agentId: 'agt_codex', projectId: proj2.id, text: 'HIST2_' + i + ' ' + 'h'.repeat(120) });",
+      "}",
+      "// MARK:p2test-lockwait - 第一次并行 send 后台跑，HTTP 立即返回但 roomLock 仍被占；",
+      "// 第二次 send 会拿 409（无 replies 字段），这里先轮询等锁释放。",
+      "for (let w = 0; w < 240; w++) {",
+      "  const stt = await post('/api/state', {});",
+      "  const lm = stt.json && stt.json.state && stt.json.state.room && stt.json.state.room.lockMode;",
+      "  if (!lm || lm === 'idle') break;",
+      "  await new Promise((r) => setTimeout(r, 250));",
+      "}",
+      "resetTruncateCallCount();",
+      "const resOn = await post('/api/room/send', { text: '四成员并行共享', projectId: proj2.id, agentIds: ['agt_qwen', 'agt_glm', 'agt_kimi'], serial: false, bridgeEnabled: true });",
+      "const onCalls = getTruncateCallCount();",
+      "console.log(JSON.stringify({ offStatus: resOff.status, onStatus: resOn.status, offReplies: (resOff.json.replies || []).length, onReplies: (resOn.json.replies || []).length, offCalls, onCalls }));",
+      "process.exit(0);",
+    ].join('\n');
+    const cleanEnv = { ...process.env, DSH_MULTIAGENT_HOME: parallelDir, QWEN_API_KEY: '', GLM_API_KEY: '', KIMI_API_KEY: '', GEMINI_API_KEY: '' };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+    const parOut = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      cwd: join(dir, '..'),
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 15000,
+    }).trim());
+    assert.equal(parOut.offReplies, 3);
+    assert.equal(parOut.onReplies, 3);
+    assert.equal(parOut.offCalls, 12, '关闭共享底座时 3 成员 × 4 条历史应调 truncateHeadTail 12 次');
+    assert.equal(parOut.onCalls, 4, '开启共享底座时底座只裁 4 条历史各一次，3 个成员复用缓存（12 → 4）');
+
+    // 4) Pinned 卡：.project-context.md (<=2KB) + KB 目录索引卡 (<=1KB, 不带正文)
+    const projRoot = join(dir, 'pinned-proj');
+    await mkdir(projRoot, { recursive: true });
+    await writeFile(join(projRoot, PROJECT_CONTEXT_FILE), '# PinnedCtx\n关键约束：只读目录卡', 'utf8');
+    const mockKb = join(dir, '00-总索引.md');
+    await writeFile(mockKb, [
+      '---',
+      'project: 全局',
+      '---',
+      '# 知识库总索引',
+      '## 四工程卡片清单',
+      '**忆遥** — [[知识库/忆遥/00-忆遥MOC|MOC]]',
+      '**协同面板** — [[知识库/协同面板/00-MOC|MOC]]',
+      '## 数据库（结构化台账）',
+      '| [[知识库/数据库/工程台账]] | 状态总表 |',
+      '## 维护规则',
+      '- BODY_SHOULD_NOT_BE_INCLUDED 正文规则绝不能进入索引卡',
+    ].join('\n'), 'utf8');
+    const pinned = await readPinnedContext({ id: 'prj_pin', path: projRoot }, { kbIndexPath: mockKb });
+    assert.ok(Buffer.byteLength(pinned.projectContext, 'utf8') <= PROJECT_CONTEXT_MAX_BYTES);
+    assert.ok(Buffer.byteLength(pinned.kbCard, 'utf8') <= KB_CARD_MAX_BYTES);
+    assert.ok(Buffer.byteLength(pinned.text, 'utf8') <= PINNED_CARD_MAX_BYTES);
+    assert.match(pinned.kbCard, /\[\[知识库\/协同面板\/00-MOC\|MOC\]\]/);
+    assert.doesNotMatch(pinned.kbCard, /BODY_SHOULD_NOT_BE_INCLUDED/, '索引卡不得带正文规则段');
+    assert.equal(pinned.blocks.length, 2);
+
+    // 5) 通道 A/B 消费前 mtimeMs:size 校验：篡改文件后标 stale、拒用旧块、改用通道 A 重读
+    const slicePath = join(dir, 'slice.txt');
+    await writeFile(slicePath, 'OLD_CHANNEL_B_SLICE', 'utf8');
+    const st0 = await stat(slicePath);
+    const chanBBlock = {
+      blockType: 'code_slice',
+      blockId: 'slice.txt',
+      path: slicePath,
+      channel: 'B',
+      mtimeMs: Number(st0.mtimeMs),
+      size: Number(st0.size),
+      text: 'OLD_CHANNEL_B_SLICE',
+    };
+    const freshCheck = consumeVerifiedBlockSync(chanBBlock);
+    assert.equal(freshCheck.stale, false);
+    assert.equal(freshCheck.channel, 'B');
+    assert.equal(freshCheck.text, 'OLD_CHANNEL_B_SLICE');
+
+    await writeFile(slicePath, 'NEW_CHANNEL_A_FRESH_CONTENT_LEN_CHANGED', 'utf8');
+    const staleSync = consumeVerifiedBlockSync(chanBBlock);
+    assert.equal(staleSync.stale, true);
+    assert.equal(staleSync.rejectedOld, true);
+    assert.equal(staleSync.channel, 'A');
+    assert.equal(staleSync.text, 'NEW_CHANNEL_A_FRESH_CONTENT_LEN_CHANGED');
+
+    const staleAsync = await verifyAndRefreshBlock(chanBBlock);
+    assert.equal(staleAsync.stale, true);
+    assert.equal(staleAsync.rejectedOld, true);
+    assert.equal(staleAsync.channel, 'A');
+    assert.equal(staleAsync.text, 'NEW_CHANNEL_A_FRESH_CONTENT_LEN_CHANGED');
+
+    const promptWithStaleBlock = buildRoomPrompt({
+      agent: { id: 'agt_codex', name: 'Codex', role: 'builder' },
+      provider: { id: 'codex', kind: 'cli', capabilities: { fsRead: true, fsWrite: true } },
+      project: { id: 'prj_s', name: 'S', path: dir },
+      room: { protocol: '规则' },
+      history: [],
+      userText: '检查校验',
+      contextBlocks: [chanBBlock],
+    });
+    assert.doesNotMatch(promptWithStaleBlock, /OLD_CHANNEL_B_SLICE/, '进 prompt 前必须拒用旧块');
+    assert.match(promptWithStaleBlock, /NEW_CHANNEL_A_FRESH_CONTENT_LEN_CHANGED/, '应改用通道 A 重读最新内容');
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

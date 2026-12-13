@@ -296,16 +296,20 @@ curl -X POST "$DSH_HOST/dsh-multiagent/api/room/send" \
 
 | 局限 | 说明 |
 | :--- | :--- |
-| 假跑审计范围 | 只覆盖 `project.path` 对应目录，跨目录的改动无法感知 |
-| `missing_cited_path` | 仅识别绝对路径 |
-| API 类 agent | 天生没有本地文件工具 |
+| 假跑审计范围 | 已扩展至 `[project.path, provider.workdir, ...provider.addDirs]` 多基准目录；仅跨到未登记目录的改动仍无法感知 |
+| `missing_cited_path` | 仅识别绝对路径或上述已登记基准下的相对路径 |
+| API 类 agent | 天生没有本地文件工具（`qwen` / `glm` / `kimi` / `gemini_api`） |
+| 会议室默认成员 | 默认自动成员 `agt_lead`、`agt_codex`；活跃成员含 `agt_antigravity`（`agy` CLI）、`agt_gemini`（`gemini_web`）、`agt_gemini_agent`（只读审查）等 |
 | host 改动生效方式 | 必须重启 DSH 才能加载 |
 | 前端自检边界 | UI 依赖 DSH GUI 的 token，本地脚本无法直接访问，只能验证 API |
 
-提交前运行自检脚本，19/19 全部通过才算合格：
+提交前运行语法与全套单测校验（`store.test.mjs` 41+ 条，含隔离预加载与三仓同步；另含 `router.test.mjs` 6+ 条）：
 
 ```bash
-node scripts/precheck.mjs
+npm run check
+npm test
+node --import ./test/_log-isolation.mjs --test test/router.test.mjs
+node scripts/sync-variants.mjs --dry-run
 ```
 
 ---
