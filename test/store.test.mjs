@@ -2157,3 +2157,66 @@ test('phase2: L3 sharedContextBase parity, 3-member parallel 12->4 truncate redu
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+// MARK:stage-summary — 独立和共享历史均兼容旧摘要，且不泄漏其他工程的摘要。
+test('room and lead prompts include summaries but exclude system notices', () => {
+  const agent = { id: 'host', name: '主持', role: 'builder' };
+  const history = [
+    { kind: 'summary', summaryId: 's1', text: '新版阶段摘要' },
+    { kind: 'system', summaryId: 's0', text: '旧版阶段摘要' },
+    { kind: 'system', text: '普通系统通知' },
+    { kind: 'summary', projectId: 'other', text: '外部摘要' },
+    { kind: 'agent', text: '主持后续发言' },
+  ].map((m, i) => ({ id: String(i), agentId: agent.id, projectId: 'p', ...m }));
+  const args = { project: { id: 'p', name: '示例' }, agent, provider: {}, room: {}, history, userText: '继续' };
+  for (const sharedBase of [null, prepareSharedRoomBase(args)]) {
+    for (const build of [buildRoomPrompt, buildLeadPrompt]) {
+      const prompt = build({ ...args, sharedBase });
+      assert.match(prompt, /新版阶段摘要/);
+      assert.match(prompt, /旧版阶段摘要/);
+      assert.doesNotMatch(prompt, /普通系统通知|外部摘要/);
+    }
+  }
+});
+
+// MARK:stage-summary — 通过临时仓验证八段、摘要关联、空段和极长输入。
+test('summarizeRoom stores eight scoped sections and preserves constraints within 1200 chars', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-stage-'));
+  try {
+    const store = createStore(dir);
+    const projectId = 'prj_xinqiao';
+    const phase = await store.upsertPhase({ projectId, name: '回归', goal: '跑完测试' });
+    const scope = { projectId, phaseId: phase.id };
+    const state = await store.load();
+    const room = state.rooms[0];
+    room.protocol = '先验收';
+    room.orch = { ...scope, round: 2, maxRounds: 3 };
+    const messages = [
+      { ...scope, kind: 'user', text: '修复摘要。跳过第二句' },
+      { ...scope, kind: 'agent', agentId: 'agt_codex', text: '已修 D:\\demo\\a.js。', refs: ['D:\\demo\\a.js', { path: 'lib/b.js' }] },
+      { ...scope, kind: 'agent', agentId: 'agt_codex', status: 'failed', summary: '超时', text: '等待重试' },
+      { kind: 'agent', projectId: 'other', text: '完成外部工作' },
+    ];
+    state.proposals.push({ ...scope, title: '复核', status: 'pending' });
+    state.tasks.push({ ...scope, title: '联调', status: 'blocked' });
+    await store.save(state);
+    for (const m of messages) await store.appendRoomMessage(m);
+    const sum = await store.summarizeRoom(scope);
+    const msg = (await store.roomSnapshot()).room.messages.find(m => m.summaryId === sum.id);
+    assert.equal(msg.kind, 'summary');
+    assert.equal(msg.text, sum.text);
+    for (const part of ['① 目标 先验收；修复摘要', '② 决策 已修', '③ 文件 D:\\demo\\a.js；lib/b.js',
+      '④ 踩坑 超时', '⑤ 待办 提案·复核；任务·联调', '⑥ 状态 Codex：', '⑦ 下一步 轮次 2/3；跑完测试', '⑧ 约束']) {
+      assert.ok(sum.text.includes(part), sum.text);
+    }
+    assert.doesNotMatch(sum.text, /跳过第二句|外部工作|暂无/);
+    const next = await store.load();
+    next.rooms[0].messages = [{ ...scope, kind: 'agent', status: 'loop_broken', text: '完成' + '长'.repeat(3000) }];
+    await store.save(next);
+    const { text } = await store.summarizeRoom(scope);
+    assert.ok(text.length <= 1200);
+    assert.doesNotMatch(text, /③ 文件/);
+    assert.match(text, /④ 踩坑 完成长{38}\n/);
+    assert.ok(text.endsWith('不读写 agent.cordis.yml / views.json / memory.db'));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
