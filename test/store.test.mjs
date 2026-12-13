@@ -2220,3 +2220,35 @@ test('summarizeRoom stores eight scoped sections and preserves constraints withi
     assert.ok(text.endsWith('不读写 agent.cordis.yml / views.json / memory.db'));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+// MARK:summary-path-filter — 摘要的 ③ 文件段必须过滤正则示例/通配符，④ 踩坑段要提到错误正文而不是模型名。
+test('summary filters regex-like paths and surfaces the error line', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-sumq-'));
+  try {
+    const store = createStore(join(dir, 'st'));
+    const p = await store.upsertProject({ name: 'qtest', path: join(dir, 'p') });
+
+    await store.appendRoomMessage({
+      kind: 'agent', agentId: 'agt_codex', projectId: p.id, status: 'done',
+      text: '改完了 D:\\work-0\\dsh-multiagent\\lib\\store.js，正则示例 D:\\[\\w-]+.../ 不要当路径。结论：已修。',
+    });
+    await store.appendRoomMessage({
+      kind: 'agent', agentId: 'agt_codex', projectId: p.id, status: 'failed',
+      text: '【gpt-6.3-astra】 OpenAI Codex v0.177.3 -\nError: 请求超时，等待响应超过 30 秒',
+    });
+
+    const sum = await store.summarizeRoom({ projectId: p.id });
+    const text = String(sum.text || '');
+
+    // ③ 文件：正则示例被过滤，真路径保留
+    // ③ 文件：正则示例被过滤，真路径保留（用 includes 避免正则转义）
+    assert.ok(!text.includes('[\\w-]'), '正则示例不应出现在文件段');
+    assert.ok(!text.includes('.../'), '省略号路径不应出现');
+    assert.ok(text.includes('store.js'), '真路径应保留');
+    // ④ 踩坑：要提到错误正文，不能只剩模型名
+    assert.ok(text.includes('Error') || text.includes('超时'), '踩坑段应包含错误正文');
+    assert.ok(!text.includes('④ 踩坑 【gpt-6.3'), '踩坑段不应以模型名开头');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
